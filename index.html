@@ -1,0 +1,2850 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Тихий Виток</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#02040a;overflow:hidden;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  #gl,#ui{position:fixed;left:0;top:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="ui"></canvas>
+<script src="three.min.js"></script>
+<script src="https://st.max.ru/js/max-web-app.js"></script>
+<script>
+"use strict";
+/* ============ «ТИХИЙ ВИТОК» v0.4 — 3D · вкладки АНГАР / БОЙ ============ */
+
+const glc = document.getElementById('gl');
+const uic = document.getElementById('ui');
+const uctx = uic.getContext('2d');
+const VW = 720, VH = 1280;
+let W = 0, H = 0, sc = 1, ox = 0, oy = 0, dpr = 1;
+
+/* ---------- константы ---------- */
+const TIERS = 24, MAX_SLOTS = 8, DAY_LEN = 22, LVL_MAX = 10;
+const NAMES = ['Скаут','Корвет','Клипер','Фрегат','Эсминец','Крейсер','Лидер','Линкор',
+  'Дредноут','Монитор','Авианосец','Бастион','Титан','Левиафан','Архонт','Серафим',
+  'Гарпия','Цербер','Гидра','Атлас','Колосс','Оракул','Судья','Тихий Виток'];
+const PACKS = [1, 3, 10, 100, 1000, 10000];
+
+const cost1    = d => 10 * Math.pow(1.08, d - 1);
+const eRate    = t => 0.5 * Math.pow(3.6, t - 1);
+const dps      = (t, l) => 4 * Math.pow(4, t - 1) * Math.pow(1.3, l - 1);
+const lvlCost  = (t, l) => 25 * Math.pow(1.8, l) * Math.pow(1.5, t - 1);
+const dayHP    = d => 16 * Math.pow(1.15, d - 1);
+const dayN     = d => Math.min(40, Math.floor(4 + 1.1 * (d - 1)));
+const killRew  = d => 2 * Math.pow(1.2, d - 1);
+const rateNow  = s => 6 * Math.pow(1.9, s.rateLvl);
+const RATE_MAX = 60;
+const TAP_SEC = 30, TAP_COMBO_STEP = 0.2, TAP_COMBO_MAX = 15, TAP_COMBO_TIME = 1.5;
+const BELT_MAX = 40;
+const beltCost = () => 250 * Math.pow(2.0, S.beltLvl || 0);
+const beltMult = () => Math.pow(1.25, S.beltLvl || 0);
+function tapMult() { return 1 + TAP_COMBO_STEP * Math.min(Math.max((S.tapCombo || 1) - 1, 0), TAP_COMBO_MAX); }
+const RATE_COST_G = 2.05;
+const rateCost = s => 60 * Math.pow(RATE_COST_G, s.rateLvl);
+const slotCost = s => 120 * Math.pow(2.0, s.slotsN - 2);
+
+/* модули: 4 типа, как Cannon/Armor/Generator/Core в MergeTD */
+const MOD_TYPES = [
+  { name: 'Орудие',    stat: '+15% урон',          dmg: 0.15 },
+  { name: 'Скорострел', stat: '+10% темп огня',     rate: 0.10 },
+  { name: 'Реактор',    stat: '+8% энергия ангара', e: 0.08 },
+  { name: 'Ядро',       stat: '+25% урон',          dmg: 0.25 }
+];
+const MOD_SLOTS = 2;
+const modCost = () => 150 * Math.pow(1.6, S.modBuys || 0);
+
+/* ядра и премиум-ветка (аналог Premium Towers в MergeTD) */
+const PREM_TIERS = 6, PREM_MULT = 4, PREM_COST = 2;
+const PREM_NAMES = ['Эхо', 'Тень', 'Вихрь', 'Пламя', 'Разлом', 'Бездна'];
+
+/* ветки кораблей — зависят от тира: t%3 = 1 Штурмовик, 2 Щит, 0 Поддержка */
+const ROLE_NAMES = ['Штурмовик', 'Щит', 'Поддержка'];
+const ROLE_COLORS = ['#ff9b6b', '#7fd7ff', '#8ef0c0'];
+const ROLE_DESC = ['+25% урона', 'копит щит базы: +1 за 8 сек (макс 10), щит гасит прорывы', '+15% урона всем кораблям на поле'];
+const ROLE_SHORT = ['+25% урона', 'щит базы', '+15% урона всем'];
+const SHIELD_MAX = 10, SHIELD_TIME = 8;
+function roleOf(t) { return (t % 3 === 1) ? 0 : (t % 3 === 2) ? 1 : 2; }
+function roleDmgMult(t) { return roleOf(t) === 0 ? 1.25 : 1; }
+function supportMult() {
+  let n = 0;
+  for (let i = 0; i < S.slotsN; i++) { const s = S.slots[i]; if (s.t && roleOf(s.t) === 2) n++; }
+  return 1 + 0.15 * n;
+}
+function shieldShips() {
+  let n = 0;
+  for (let i = 0; i < S.slotsN; i++) { const s = S.slots[i]; if (s.t && roleOf(s.t) === 1) n++; }
+  return n;
+}
+
+/* ---------- состояние ---------- */
+let nextUid = 1;
+const SAVE = 'tihiy_vitok_v4';
+function fresh() {
+  return {
+    day: 1, money: 80, energy: 0, dep: 0, rateLvl: 0, slotsN: 2, hp: 20, best: 1,
+    slots: Array.from({ length: MAX_SLOTS }, () => ({ t: 0, l: 0, p: 0, mods: [null, null] })),
+    belt: new Array(TIERS + 1).fill(0),
+    tab: 'hangar', over: false, sel: -1, mode: null, wave: null, pauseT: 1.0, toastT: 0, toastText: '',
+    mods: [], modBuys: 0, cores: 0, premBelt: new Array(PREM_TIERS + 1).fill(0), shield: 0, shieldAcc: 0,
+    snd: true, tutPage: 0, deploySlot: 0, beltLvl: 0, tapCombo: 0, tapT: 0,
+    volSfx: 0.7, volMus: 0.5, volVoice: 0.8
+  };
+}
+function load() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SAVE));
+    if (s && s.day >= 1 && Array.isArray(s.belt)) {
+      s.wave = null; s.pauseT = 1.0; s.toastT = 0; s.sel = -1;
+      if (s.tab !== 'battle') s.tab = 'hangar';
+      while (s.slots.length < MAX_SLOTS) s.slots.push({ t: 0, l: 0, mods: [null, null] });
+      for (const sh of s.slots) if (!sh.mods) sh.mods = [null, null];
+      while (s.belt.length < TIERS + 1) s.belt.push(0);
+      if (!Array.isArray(s.mods)) s.mods = [];
+      if (typeof s.modBuys !== 'number') s.modBuys = 0;
+      if (typeof s.cores !== 'number') s.cores = 0;
+      if (typeof s.shield !== 'number') s.shield = 0;
+      if (typeof s.shieldAcc !== 'number') s.shieldAcc = 0;
+      if (typeof s.snd !== 'boolean') s.snd = true;
+      if (typeof s.tutPage !== 'number') s.tutPage = (s.day > 2 ? -1 : 0);
+      if (typeof s.deploySlot !== 'number') s.deploySlot = 0;
+      if (typeof s.beltLvl !== 'number') s.beltLvl = 0;
+      if (typeof s.volSfx !== 'number') s.volSfx = 0.7;
+      if (typeof s.volMus !== 'number') s.volMus = 0.5;
+      if (typeof s.volVoice !== 'number') s.volVoice = 0.8;
+      s.tapCombo = 0; s.tapT = 0;
+      if (!s.coresBack) { s.cores += Math.floor((s.day - 1) / 5); s.coresBack = true; }
+      if (!Array.isArray(s.premBelt)) s.premBelt = new Array(PREM_TIERS + 1).fill(0);
+      while (s.premBelt.length < PREM_TIERS + 1) s.premBelt.push(0);
+      for (const sh of s.slots) if (typeof sh.p !== 'number') sh.p = 0;
+      s.mode = null;
+      let mx = 0; for (const m of s.mods) mx = Math.max(mx, m.id || 0);
+      nextUid = mx + 1;
+      return s;
+    }
+  } catch (e) {}
+  return null;
+}
+let S = load() || fresh();
+let hasSave = !!localStorage.getItem(SAVE);
+let uiScreen = 'menu';
+let menuNewT = 0;
+if (!hasSave) S.tutPage = -1;
+function save() {
+  try { localStorage.setItem(SAVE, JSON.stringify(Object.assign({}, S, { wave: null }))); } catch (e) {}
+}
+
+/* ---------- утилиты ---------- */
+function fmt(n) {
+  if (n < 1000) return Math.floor(n).toString();
+  const u = ['', 'K', 'M', 'B', 'T', 'Q', 'Qi', 'Sx'];
+  let i = 0, x = n;
+  while (x >= 1000 && i < u.length - 1) { x /= 1000; i++; }
+  return (x >= 100 ? x.toFixed(0) : x.toFixed(1)) + u[i];
+}
+function tierHue(t) { return (t * 47) % 360; }
+function tierCss(t) { return 'hsl(' + tierHue(t) + ',82%,62%)'; }
+function tierHex(t) { const c = new THREE.Color(); c.setHSL(tierHue(t) / 360, 0.8, 0.55); return c.getHex(); }
+function rr(c, x, y, w, h, rad) {
+  c.beginPath(); c.moveTo(x + rad, y);
+  c.arcTo(x + w, y, x + w, y + h, rad); c.arcTo(x + w, y + h, x, y + h, rad);
+  c.arcTo(x, y + h, x, y, rad); c.arcTo(x, y, x + w, y, rad); c.closePath();
+}
+function inRect(p, r) { return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h; }
+function toast(t) { S.toastText = t; S.toastT = 1.5; }
+
+/* ---------- звук: WebAudio-синтез (SFX + музыка + громкость) ---------- */
+let actx = null, lastShotSfx = 0;
+let masterG = null, sfxG = null, musG = null, voiceG = null, revConv = null;
+let musTimer = null, musBus = null, musBusH = null, musBusB = null, musBusM = null;
+const musH = { step: 0, next: 0 }, musB = { step: 0, next: 0 }, musM = { step: 0, next: 0 };
+let fade = null;
+const MUS_STEP = 0.10;    /* бой: 16-е доли ≈ 150 BPM */
+const MUS_CHORDS = [
+  [110.00, 164.81, 220.00, 261.63],   /* Am */
+  [87.31, 130.81, 174.61, 220.00],    /* F  */
+  [130.81, 196.00, 261.63, 329.63],   /* C  */
+  [98.00, 146.83, 196.00, 246.94]     /* G  */
+];
+const MUS_ARP = [0, 2, 1, 3, 2, 1, 3, 2];
+const MUS_LEAD = [0, -1, -1, 2, -1, -1, 3, -1, 2, -1, -1, 1, -1, -1, 0, -1];
+
+function applyVolumes() {
+  if (!actx) return;
+  masterG.gain.value = S.snd ? 1 : 0;
+  sfxG.gain.value = S.volSfx;
+  musG.gain.value = S.volMus;
+  voiceG.gain.value = S.volVoice;
+}
+function initAudio() {
+  if (!actx) {
+    try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { actx = null; }
+    if (actx) {
+      masterG = actx.createGain(); masterG.connect(actx.destination);
+      sfxG = actx.createGain(); sfxG.connect(masterG);
+      musG = actx.createGain(); musG.connect(masterG);
+      musBusH = actx.createGain(); musBusH.connect(musG);
+      musBusB = actx.createGain(); musBusB.connect(musG);
+      musBusM = actx.createGain(); musBusM.connect(musG);
+      musBusH.gain.value = 1; musBusB.gain.value = 0; musBusM.gain.value = 0;
+      voiceG = actx.createGain(); voiceG.connect(masterG);
+      /* реверб-«зал» из затухающего шума — космос */
+      const len = Math.floor(actx.sampleRate * 2.2);
+      const buf = actx.createBuffer(2, len, actx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = buf.getChannelData(ch);
+        for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.8);
+      }
+      revConv = actx.createConvolver(); revConv.buffer = buf;
+      const revGain = actx.createGain(); revGain.gain.value = 0.55;
+      revConv.connect(revGain); revGain.connect(masterG);
+      applyVolumes();
+      startMusic();
+    }
+  }
+  if (actx && actx.state === 'suspended') actx.resume();
+}
+function voice(opt) {
+  if (!actx) return;
+  const t0 = (opt.t !== undefined) ? opt.t : actx.currentTime + (opt.when || 0);
+  const dur = opt.dur || 0.2, vol = opt.vol || 0.1;
+  const o = actx.createOscillator(); o.type = opt.type || 'sine';
+  o.frequency.setValueAtTime(opt.f0, t0);
+  if (opt.f1) o.frequency.exponentialRampToValueAtTime(Math.max(1, opt.f1), t0 + dur);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol, t0 + (opt.att || 0.012));
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  let node = o;
+  if (opt.lp) {
+    const f = actx.createBiquadFilter(); f.type = opt.lpType || 'lowpass';
+    f.frequency.setValueAtTime(opt.lp, t0);
+    if (opt.lp1) f.frequency.exponentialRampToValueAtTime(Math.max(30, opt.lp1), t0 + dur);
+    f.Q.value = opt.q || 1;
+    node.connect(f); node = f;
+  }
+  node.connect(g);
+  g.connect(opt.bus || sfxG);
+  if (opt.rev) { const rg = actx.createGain(); rg.gain.value = opt.rev; g.connect(rg); rg.connect(revConv); }
+  o.start(t0); o.stop(t0 + dur + 0.05);
+}
+function noiseBurst(opt) {
+  if (!actx) return;
+  const t0 = actx.currentTime + (opt.when || 0);
+  const dur = opt.dur || 0.15;
+  const len = Math.max(64, Math.floor(actx.sampleRate * dur));
+  const buf = actx.createBuffer(1, len, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+  const src = actx.createBufferSource(); src.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type = opt.ftype || 'bandpass';
+  f.frequency.setValueAtTime(opt.f0 || 800, t0);
+  if (opt.f1) f.frequency.exponentialRampToValueAtTime(Math.max(30, opt.f1), t0 + dur);
+  f.Q.value = opt.q || 1.2;
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(opt.vol || 0.1, t0 + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  src.connect(f); f.connect(g); g.connect(sfxG);
+  if (opt.rev) { const rg = actx.createGain(); rg.gain.value = opt.rev; g.connect(rg); rg.connect(revConv); }
+  src.start(t0); src.stop(t0 + dur + 0.02);
+}
+function sfx(name) {
+  if (!S.snd || !actx) return;
+  switch (name) {
+    case 'shot': {
+      const now = performance.now(); if (now - lastShotSfx < 110) return; lastShotSfx = now;
+      voice({ f0: 1700, f1: 260, dur: 0.11, type: 'sawtooth', vol: 0.05, lp: 3200, lp1: 700, q: 3 });
+      voice({ f0: 2400, f1: 900, dur: 0.07, type: 'sine', vol: 0.03, rev: 0.4 });
+      break;
+    }
+    case 'buy':
+      voice({ f0: 520, f1: 760, dur: 0.14, type: 'sine', vol: 0.07, rev: 0.5 });
+      voice({ f0: 1040, f1: 1520, dur: 0.22, type: 'triangle', vol: 0.035, when: 0.05, rev: 0.7 });
+      break;
+    case 'merge': {
+      const n = [523.25, 659.25, 783.99, 1046.5];
+      for (let i = 0; i < n.length; i++) voice({ f0: n[i], dur: 0.3, type: 'triangle', vol: 0.05, when: i * 0.06, rev: 0.8 });
+      break;
+    }
+    case 'upgrade':
+      voice({ f0: 392, dur: 0.32, type: 'triangle', vol: 0.05, rev: 0.7 });
+      voice({ f0: 587.33, dur: 0.32, type: 'triangle', vol: 0.04, when: 0.05, rev: 0.7 });
+      voice({ f0: 783.99, dur: 0.4, type: 'sine', vol: 0.04, when: 0.1, rev: 0.8 });
+      break;
+    case 'coin':
+      voice({ f0: 1568, dur: 0.22, type: 'sine', vol: 0.05, rev: 0.9 });
+      voice({ f0: 2093, dur: 0.3, type: 'sine', vol: 0.03, when: 0.05, rev: 1 });
+      break;
+    case 'leak':
+      voice({ f0: 150, f1: 38, dur: 0.4, type: 'sawtooth', vol: 0.12, lp: 400, lp1: 90, q: 2, rev: 0.4 });
+      noiseBurst({ f0: 300, f1: 90, dur: 0.3, vol: 0.06, q: 0.8 });
+      break;
+    case 'shield':
+      noiseBurst({ f0: 420, f1: 2600, dur: 0.26, vol: 0.07, q: 1.6, rev: 0.6 });
+      voice({ f0: 660, f1: 990, dur: 0.3, type: 'sine', vol: 0.04, rev: 0.8 });
+      break;
+    case 'core':
+      voice({ f0: 880, dur: 0.5, type: 'sine', vol: 0.06, rev: 1 });
+      voice({ f0: 1318.5, dur: 0.6, type: 'sine', vol: 0.04, when: 0.08, rev: 1 });
+      voice({ f0: 1760, dur: 0.7, type: 'triangle', vol: 0.03, when: 0.16, rev: 1 });
+      break;
+    case 'over':
+      voice({ f0: 220, f1: 28, dur: 1.4, type: 'sawtooth', vol: 0.12, lp: 500, lp1: 60, q: 2, rev: 0.7 });
+      noiseBurst({ f0: 200, f1: 50, dur: 1.0, vol: 0.06, q: 0.7 });
+      break;
+    case 'click':
+      voice({ f0: 900, f1: 700, dur: 0.05, type: 'sine', vol: 0.04, rev: 0.3 });
+      break;
+  }
+}
+/* ---------- фоновая музыка (генеративная, «космос») ---------- */
+function musTone(f, t, dur, type, vol, rev) {
+  if (!actx) return;
+  const o = actx.createOscillator(); o.type = type || 'triangle';
+  o.frequency.setValueAtTime(f, t);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.03);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(musBus);
+  if (rev) { const rg = actx.createGain(); rg.gain.value = rev; g.connect(rg); rg.connect(revConv); }
+  o.start(t); o.stop(t + dur + 0.05);
+}
+function musPad(freqs, t, dur) {
+  if (!actx) return;
+  for (const f of freqs) {
+    const o = actx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f * (1 + (Math.random() - 0.5) * 0.008);
+    const o2 = actx.createOscillator(); o2.type = 'sine'; o2.frequency.value = f;
+    const lp = actx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 640; lp.Q.value = 0.7;
+    const g = actx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.03, t + 1.4);
+    g.gain.setValueAtTime(0.03, t + dur - 1.4);
+    g.gain.linearRampToValueAtTime(0.0001, t + dur);
+    o.connect(lp); o2.connect(lp); lp.connect(g); g.connect(musBus);
+    const rg = actx.createGain(); rg.gain.value = 0.5; g.connect(rg); rg.connect(revConv);
+    o.start(t); o.stop(t + dur + 0.1); o2.start(t); o2.stop(t + dur + 0.1);
+  }
+}
+function musBass(f, t, dur, vol) {
+  const o = actx.createOscillator(); o.type = 'sawtooth'; o.frequency.setValueAtTime(f, t);
+  const lp = actx.createBiquadFilter(); lp.type = 'lowpass'; lp.Q.value = 4;
+  lp.frequency.setValueAtTime(520, t); lp.frequency.exponentialRampToValueAtTime(130, t + dur);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(lp); lp.connect(g); g.connect(musBus);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+function musArp(f, t, dur, vol) {
+  const o = actx.createOscillator(); o.type = 'square'; o.frequency.setValueAtTime(f, t);
+  const lp = actx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2400;
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.006);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(lp); lp.connect(g); g.connect(musBus);
+  const rg = actx.createGain(); rg.gain.value = 0.45; g.connect(rg); rg.connect(revConv);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+function musLead(f, t, dur, vol) {
+  const o = actx.createOscillator(); o.type = 'triangle'; o.frequency.setValueAtTime(f, t);
+  o.frequency.setValueAtTime(f, t); o.frequency.linearRampToValueAtTime(f * 1.005, t + dur);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.015);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(musBus);
+  const rg = actx.createGain(); rg.gain.value = 0.7; g.connect(rg); rg.connect(revConv);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+function musKick(t) {
+  const o = actx.createOscillator(); o.type = 'sine';
+  o.frequency.setValueAtTime(160, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.13);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.22, t + 0.006);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+  o.connect(g); g.connect(musBus); o.start(t); o.stop(t + 0.2);
+}
+function musHat(t, vol) {
+  const len = Math.floor(actx.sampleRate * 0.045);
+  const buf = actx.createBuffer(1, len, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = actx.createBufferSource(); src.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 6500;
+  const g = actx.createGain(); g.gain.value = vol;
+  src.connect(f); f.connect(g); g.connect(musBus); src.start(t);
+}
+function musSnare(t) {
+  const len = Math.floor(actx.sampleRate * 0.14);
+  const buf = actx.createBuffer(1, len, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.6);
+  const src = actx.createBufferSource(); src.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1900; f.Q.value = 0.8;
+  const g = actx.createGain(); g.gain.value = 0.09;
+  src.connect(f); f.connect(g); g.connect(musBus);
+  const rg = actx.createGain(); rg.gain.value = 0.45; g.connect(rg); rg.connect(revConv);
+  src.start(t);
+  const o = actx.createOscillator(); o.type = 'triangle';
+  o.frequency.setValueAtTime(200, t); o.frequency.exponentialRampToValueAtTime(120, t + 0.1);
+  const g2 = actx.createGain(); g2.gain.setValueAtTime(0.06, t); g2.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+  o.connect(g2); g2.connect(musBus); o.start(t); o.stop(t + 0.15);
+}
+function musStab(freqs, t, dur, vol) {
+  for (const f of freqs) {
+    const o = actx.createOscillator(); o.type = 'sawtooth'; o.frequency.setValueAtTime(f, t);
+    const lp = actx.createBiquadFilter(); lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(2600, t); lp.frequency.exponentialRampToValueAtTime(500, t + dur);
+    lp.Q.value = 2;
+    const g = actx.createGain();
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(lp); lp.connect(g); g.connect(musBus);
+    o.start(t); o.stop(t + dur + 0.02);
+  }
+}
+function musPluck(f, t, dur, vol) {
+  const o = actx.createOscillator(); o.type = 'triangle'; o.frequency.setValueAtTime(f, t);
+  const o2 = actx.createOscillator(); o2.type = 'sine'; o2.frequency.setValueAtTime(f * 2, t);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  const g2 = actx.createGain();
+  g2.gain.setValueAtTime(0.0001, t); g2.gain.exponentialRampToValueAtTime(vol * 0.35, t + 0.008);
+  g2.gain.exponentialRampToValueAtTime(0.0001, t + dur * 0.5);
+  o.connect(g); g.connect(musBus); o2.connect(g2); g2.connect(musBus);
+  const rg = actx.createGain(); rg.gain.value = 0.8; g.connect(rg); rg.connect(revConv);
+  o.start(t); o.stop(t + dur + 0.05); o2.start(t); o2.stop(t + dur * 0.5 + 0.05);
+}
+function musSub(f, t, dur, vol) {
+  const o = actx.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(f, t);
+  const o2 = actx.createOscillator(); o2.type = 'triangle'; o2.frequency.setValueAtTime(f * 2, t);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + 0.05);
+  g.gain.setValueAtTime(vol, t + dur * 0.6);
+  g.gain.linearRampToValueAtTime(0.0001, t + dur);
+  const g2 = actx.createGain();
+  g2.gain.setValueAtTime(0.0001, t); g2.gain.linearRampToValueAtTime(vol * 0.25, t + 0.05);
+  g2.gain.linearRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(musBus); o2.connect(g2); g2.connect(musBus);
+  o.start(t); o.stop(t + dur + 0.05); o2.start(t); o2.stop(t + dur + 0.05);
+}
+function musShaker(t, vol) {
+  const len = Math.floor(actx.sampleRate * 0.07);
+  const buf = actx.createBuffer(1, len, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2);
+  const src = actx.createBufferSource(); src.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 5200;
+  const g = actx.createGain(); g.gain.value = vol;
+  src.connect(f); f.connect(g); g.connect(musBus); src.start(t);
+}
+function musRim(t) {
+  const len = Math.floor(actx.sampleRate * 0.05);
+  const buf = actx.createBuffer(1, len, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3);
+  const src = actx.createBufferSource(); src.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1700; f.Q.value = 3;
+  const g = actx.createGain(); g.gain.value = 0.05;
+  src.connect(f); f.connect(g); g.connect(musBus);
+  const rg = actx.createGain(); rg.gain.value = 0.5; g.connect(rg); rg.connect(revConv);
+  src.start(t);
+}
+function musKickSoft(t) {
+  const o = actx.createOscillator(); o.type = 'sine';
+  o.frequency.setValueAtTime(110, t); o.frequency.exponentialRampToValueAtTime(50, t + 0.14);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.13, t + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+  o.connect(g); g.connect(musBus); o.start(t); o.stop(t + 0.25);
+}
+
+/* ================= ТЕМА БОЯ: быстро (~150 BPM), минор, драйв ================= */
+function scheduleBattle(now) {
+  while (musB.next < now + 0.8) {
+    const step = musB.step, t = musB.next;
+    const s16 = step % 16;
+    const ph = Math.floor(step / 8) % MUS_CHORDS.length;   /* гармония меняется каждые 8 шагов */
+    const ch = MUS_CHORDS[ph];
+    if (s16 % 8 === 0) musPad(ch, t, MUS_STEP * 8);
+    /* рычащий бас 16-ми + октавный ответ на «и» */
+    if (s16 % 4 === 0) musBass(ch[0] / 2, t, MUS_STEP * 1.3, 0.2);
+    if (s16 % 4 === 2) musBass(ch[0] * 1.5, t, MUS_STEP * 0.85, 0.12);
+    /* стаккато-аккорд (stab) на оффбит */
+    if (s16 % 8 === 6) musStab(ch, t, MUS_STEP * 1.6, 0.055);
+    /* арпеджио 16-е */
+    musArp(ch[MUS_ARP[s16 % 8]] * 2, t, MUS_STEP * 0.9, 0.05);
+    /* агрессивный лид — раз в 2 такта */
+    if (Math.floor(step / 16) % 2 === 1 && MUS_LEAD[s16] >= 0) musLead(ch[MUS_LEAD[s16]] * 2, t, MUS_STEP * 2.2, 0.055);
+    /* ударные: бочка с синкопами, снейр на 2/4, хэт 16-е */
+    if (s16 % 8 === 0 || s16 === 6 || s16 === 11 || s16 === 14) musKick(t);
+    if (s16 % 8 === 4) musSnare(t);
+    if (s16 % 2 === 0) musHat(t, (s16 % 4 === 0) ? 0.05 : 0.028);
+    if (s16 === 15 && Math.floor(step / 16) % 2 === 1) musSnare(t);
+    musB.step++; musB.next += MUS_STEP;
+  }
+}
+
+/* ================= ТЕМА АНГАРА: свинг, мажор, колокольчики (~94 BPM) ================= */
+const MUS_STEP_H = 0.16;
+const MUS_CH_H = [
+  [130.81, 196.00, 261.63, 329.63],   /* C  (мажор) */
+  [98.00, 146.83, 196.00, 246.94],    /* G  */
+  [110.00, 164.81, 220.00, 261.63],   /* Am */
+  [87.31, 130.81, 174.61, 220.00]     /* F  */
+];
+const MUS_ARP_H = [0, 2, 1, 3, 2, 1, 3, 2];
+const MUS_LEAD_H = [0, -1, -1, 2, -1, -1, 3, -1, 2, -1, -1, 1, -1, -1, 0, -1];
+function scheduleHangar(now) {
+  while (musH.next < now + 0.8) {
+    const step = musH.step, t = musH.next;
+    const bar = Math.floor(step / 16) % MUS_CH_H.length;
+    const ch = MUS_CH_H[bar];
+    const s16 = step % 16;
+    if (s16 === 0) musPad(ch, t, MUS_STEP_H * 16 * 1.15);
+    /* мягкий сабовый бас (синус), ниже и спокойнее боевого */
+    if (s16 % 8 === 0) musSub(ch[0] / 2, t, MUS_STEP_H * 3.5, 0.14);
+    if (s16 % 8 === 5) musSub(ch[0] * 0.75, t, MUS_STEP_H * 2.0, 0.10);
+    /* колокольчиковое арпеджио (свинг) */
+    musPluck(ch[MUS_ARP_H[s16 % 8]] * 2, t, 0.5, 0.045);
+    /* колокольчик-мелодия */
+    if (MUS_LEAD_H[s16] >= 0) musPluck(ch[MUS_LEAD_H[s16]] * 4, t, 1.1, 0.032);
+    /* лёгкая перкуссия: шейкер, мягкая бочка на 1 и 3, римшот на 2 и 4 */
+    if (s16 % 2 === 0) musShaker(t, (s16 % 4 === 0) ? 0.028 : 0.018);
+    if (s16 % 8 === 0) musKickSoft(t);
+    if (s16 === 4 || s16 === 12) musRim(t);
+    musH.step++;
+    /* свинг: чётные шаги короче, нечётные длиннее */
+    musH.next += (musH.step % 2) ? MUS_STEP_H * 1.22 : MUS_STEP_H * 0.78;
+  }
+}
+
+/* ================= ТЕМА МЕНЮ: спокойный релакс (≈36 BPM, maj7, колокольчики) ================= */
+const MUS_STEP_M = 0.42;
+const MUS_CH_M = [
+  [130.81, 196.00, 246.94, 329.63],   /* Cmaj7 */
+  [110.00, 164.81, 196.00, 261.63],   /* Am7   */
+  [87.31, 130.81, 174.61, 220.00],    /* Fmaj7 */
+  [98.00, 146.83, 196.00, 246.94]     /* G     */
+];
+const MUS_LEAD_M = [3, -1, -1, -1, 2, -1, -1, -1, 1, -1, -1, -1, 2, -1, -1, -1];
+function scheduleMenu(now) {
+  while (musM.next < now + 0.8) {
+    const step = musM.step, t = musM.next;
+    const bar = Math.floor(step / 16) % MUS_CH_M.length;
+    const ch = MUS_CH_M[bar];
+    const s16 = step % 16;
+    if (s16 === 0) musPad(ch, t, MUS_STEP_M * 16 * 1.3);
+    if (s16 === 0) musSub(ch[0] / 2, t, MUS_STEP_M * 14, 0.09);
+    if (s16 % 4 === 2) musPluck(ch[2] * 2, t, 1.4, 0.028);
+    if (MUS_LEAD_M[s16] >= 0) musPluck(ch[MUS_LEAD_M[s16]] * 4, t, 2.2, 0.03);
+    musM.step++; musM.next += MUS_STEP_M;
+  }
+}
+function scheduleMusic() {
+  if (!actx) return;
+  const now = actx.currentTime;
+  if (musBusM.gain.value > 0.02) { musBus = musBusM; scheduleMenu(now); }
+  if (musBusH.gain.value > 0.02) { musBus = musBusH; scheduleHangar(now); }
+  if (musBusB.gain.value > 0.02) { musBus = musBusB; scheduleBattle(now); }
+}
+function setMusicMode(mode) {
+  if (!actx) return;
+  const now = actx.currentTime;
+  const pairs = [[musBusM, mode === 'menu', musM], [musBusH, mode === 'hangar', musH], [musBusB, mode === 'battle', musB]];
+  for (const pr of pairs) {
+    const g = pr[0].gain, on = pr[1], st = pr[2];
+    g.cancelScheduledValues(now);
+    g.setValueAtTime(g.value, now);
+    g.linearRampToValueAtTime(on ? 1 : 0, now + 0.9);
+    if (on && st.next < now) st.next = now + 0.05;
+  }
+}
+function startMusic() {
+  if (!actx || musTimer) return;
+  const t0 = actx.currentTime;
+  musM.next = t0 + 0.2; musH.next = t0 + 0.2; musB.next = t0 + 0.2;
+  const play = (uiScreen === 'play');
+  musBusM.gain.value = play ? 0 : 1;
+  musBusH.gain.value = (play && S.tab !== 'battle') ? 1 : 0;
+  musBusB.gain.value = (play && S.tab === 'battle') ? 1 : 0;
+  musTimer = setInterval(scheduleMusic, 200);
+}
+
+/* ---------- обучение при первом запуске ---------- */
+const TUT = [
+  { title: 'АНГАР — СЛИЯНИЕ', lines: [
+    'Покупай корабли пачками: +1 … +10000 или МАКС.',
+    'Три одинаковых корабля сливаются сами — кнопки MERGE нет.',
+    'Вся лента ангара = корабли, что ждут выхода в бой.',
+    'Корабли в ангаре качают энергию ⚡ даже во время боя.'
+  ] },
+  { title: 'ДЕПОЗИТ И ДЕНЬГИ', lines: [
+    'Корабли в ангаре дают энергию ⚡ (видно: +X/сек).',
+    'Энергия копится в баке депозита.',
+    'Конвертер превращает бак в деньги: $/сек.',
+    'Тап по баку — забрать порцию (30 сек дохода), серия тапов = КОМБО до ×4.',
+    'Кнопка «КОНВЕРТЕР +СКОРОСТЬ» ускоряет доход.'
+  ] },
+  { title: 'БОЙ', lines: [
+    'Тап по пустому слоту — развернуть лучший корабль.',
+    'Тап по кораблю — улучшить, модули, в ангар, продать.',
+    'Ветки: Штурмовик (+урон), Щит (щит базы),',
+    'Поддержка (+15% урона всем кораблям).',
+    'Слоты покупаются в ангаре: «СЛОТ В БОЮ +1».'
+  ] },
+  { title: 'ЯДРА И МОДУЛИ', lines: [
+    'Каждый 5-й день — накат. Убей босса → +1 ◈ ядро.',
+    '2 ядра → ★ премиум-корабль (сильнее обычных).',
+    'Модули дают за отбитый накат или за деньги в ангаре.',
+    'Цель: продержаться как можно больше дней.'
+  ] }
+];
+const B_TUT = { x: 190, y: 1030, w: 340, h: 76 };
+function drawTutorial() {
+  if (S.tutPage < 0) return;
+  const pg = TUT[Math.min(S.tutPage, TUT.length - 1)];
+  uctx.fillStyle = 'rgba(2,5,12,.93)'; uctx.fillRect(0, 0, VW, VH);
+  rr(uctx, 40, 300, 640, 640, 22); uctx.fillStyle = 'rgba(10,22,42,.98)'; uctx.fill();
+  uctx.strokeStyle = '#3fa9ff'; uctx.lineWidth = 2.5; uctx.stroke();
+  uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = '#9fe0ff'; uctx.font = 'bold 28px sans-serif';
+  uctx.fillText(pg.title, VW / 2, 360);
+  uctx.font = '18px sans-serif'; uctx.fillStyle = '#dfe9f5'; uctx.textAlign = 'left';
+  let y = 432;
+  for (const ln of pg.lines) { uctx.fillText('• ' + ln, 78, y); y += 46; }
+  uctx.textAlign = 'center'; uctx.fillStyle = '#5d7a99'; uctx.font = '14px sans-serif';
+  uctx.fillText((S.tutPage + 1) + ' / ' + TUT.length, VW / 2, 984);
+  btn(B_TUT, S.tutPage >= TUT.length - 1 ? 'ПОНЯТНО' : 'ДАЛЕЕ', '', '#9fe0ff', false);
+}
+function beltSum(fn) { let v = 0; for (let t = 1; t <= TIERS; t++) if (S.belt[t]) v += S.belt[t] * fn(t); return v; }
+function autoMerge() {
+  let merged = 0;
+  for (let t = 1; t < TIERS; t++) {
+    if (S.belt[t] >= 3) { const k = Math.floor(S.belt[t] / 3); S.belt[t] -= k * 3; S.belt[t + 1] += k; merged += k; }
+  }
+  return merged;
+}
+
+/* ---------- модули ---------- */
+function findMod(uid) { for (const m of S.mods) if (m.id === uid) return m; return null; }
+function modOwner(uid) {
+  for (let i = 0; i < S.slots.length; i++) { const sh = S.slots[i]; if (sh.mods && sh.mods.indexOf(uid) >= 0) return i; }
+  return -1;
+}
+function modDmgMult(sh) {
+  let v = 1; if (!sh.mods) return 1;
+  for (const id of sh.mods) { if (id == null) continue; const m = findMod(id); if (m && MOD_TYPES[m.t].dmg) v += MOD_TYPES[m.t].dmg * m.l; }
+  return v;
+}
+function modRateMult(sh) {
+  let v = 1; if (!sh.mods) return 1;
+  for (const id of sh.mods) { if (id == null) continue; const m = findMod(id); if (m && MOD_TYPES[m.t].rate) v += MOD_TYPES[m.t].rate * m.l; }
+  return v;
+}
+function reactorMult() {
+  let v = 1;
+  for (const sh of S.slots) {
+    if (!sh.mods) continue;
+    for (const id of sh.mods) { if (id == null) continue; const m = findMod(id); if (m && MOD_TYPES[m.t].e) v += MOD_TYPES[m.t].e * m.l; }
+  }
+  return v;
+}
+function effDps(sh) { return dps(sh.t, sh.l) * modDmgMult(sh) * roleDmgMult(sh.t) * supportMult(); }
+function shipModsUsed(sh) { return sh.mods ? sh.mods.filter(x => x != null).length : 0; }
+function autoMergeModules() {
+  let merged = 0, changed = true;
+  while (changed) {
+    changed = false;
+    for (const m of S.mods.slice()) {
+      if (modOwner(m.id) >= 0) continue;
+      const same = S.mods.filter(x => x.t === m.t && x.l === m.l && modOwner(x.id) < 0);
+      if (same.length >= 3) {
+        const ids = same.slice(0, 3).map(x => x.id);
+        S.mods = S.mods.filter(x => ids.indexOf(x.id) < 0);
+        S.mods.push({ id: nextUid++, t: m.t, l: m.l + 1 });
+        merged++; changed = true; break;
+      }
+    }
+  }
+  return merged;
+}
+function gainModule() {
+  const t = Math.floor(Math.random() * MOD_TYPES.length);
+  S.mods.push({ id: nextUid++, t: t, l: 1 });
+  const m = autoMergeModules();
+  const last = S.mods[S.mods.length - 1];
+  toast('Модуль: ' + MOD_TYPES[last.t].name + ' ур.' + last.l + (m ? ' · слито ×' + m : ''));
+  sfx('upgrade');
+  save();
+}
+function buyModule() {
+  const c = modCost();
+  if (S.money < c) { toast('Не хватает денег'); return; }
+  S.money -= c; S.modBuys++;
+  gainModule();
+}
+function tapMod(uid) {
+  const ship = S.sel >= 0 ? S.slots[S.sel] : null;
+  if (!ship || !ship.t) return;
+  if (!ship.mods) ship.mods = [null, null];
+  const owner = modOwner(uid);
+  const m = findMod(uid); if (!m) return;
+  const nm = MOD_TYPES[m.t].name + ' ур.' + m.l;
+  if (owner === S.sel) {
+    const k = ship.mods.indexOf(uid); ship.mods[k] = null;
+    toast('Снят: ' + nm); save(); return;
+  }
+  if (owner >= 0) { toast('Модуль уже на другом корабле'); return; }
+  const k = ship.mods.indexOf(null);
+  if (k < 0) { toast('Оба слота модулей заняты'); return; }
+  ship.mods[k] = uid; toast('Установлен: ' + nm); save();
+}
+
+/* ---------- UI-раскладка ---------- */
+const TAB_H = { x: 12, y: 104, w: 343, h: 52 };
+const TAB_B = { x: 365, y: 104, w: 343, h: 52 };
+function buyRect(i) {
+  if (i < 4) return { x: 12 + i * 176, y: 920, w: 168, h: 60 };
+  return { x: 12 + (i - 4) * 235, y: 984, w: 226, h: 60 };
+}
+const B_MAX = { x: 482, y: 984, w: 226, h: 60 };
+const B_RATE = { x: 12, y: 1050, w: 216, h: 54 };
+const B_RATEMAX = { x: 236, y: 1050, w: 120, h: 54 };
+const B_SLOT = { x: 364, y: 1050, w: 344, h: 54 };
+const B_BELT = { x: 12, y: 1110, w: 226, h: 48 };
+const B_MODBUY = { x: 246, y: 1110, w: 226, h: 48 };
+const B_PREM = { x: 480, y: 1110, w: 228, h: 48 };
+const B_UP = { x: 12, y: 1042, w: 168, h: 66 };
+const B_MODS = { x: 184, y: 1042, w: 168, h: 66 };
+const B_HANGAR = { x: 356, y: 1042, w: 168, h: 66 };
+const B_SELL = { x: 528, y: 1042, w: 168, h: 66 };
+const B_CLOSE = { x: 190, y: 1112, w: 340, h: 64 };
+const B_RESET = { x: 12, y: 1228, w: 130, h: 40 };
+const B_SND = { x: 560, y: 1228, w: 148, h: 40 };
+const DEP_CELL = { x: 252, y: 800, w: 214, h: 64 };
+const HUD_DEP = { x: 440, y: 2, w: 145, h: 84 };
+const B_RESTART = { x: 190, y: 790, w: 340, h: 96 };
+/* главное меню */
+const M_PLAY = { x: 110, y: 520, w: 500, h: 96 };
+const M_NEW = { x: 110, y: 632, w: 500, h: 96 };
+const M_SND = { x: 110, y: 744, w: 500, h: 70 };
+const M_HOW = { x: 110, y: 824, w: 500, h: 70 };
+function buyPrice(i) { return PACKS[i] * cost1(S.day); }
+
+/* ---------- игровые действия ---------- */
+function buyPack(i) {
+  const price = buyPrice(i), pack = PACKS[i];
+  if (S.money < price) { toast('Не хватает денег'); return; }
+  S.money -= price; S.belt[1] += pack;
+  const m = autoMerge();
+  toast('Куплено ' + pack + (m ? ' · сцепилось ×' + m : ''));
+  sfx(m ? 'merge' : 'buy');
+  save();
+}
+function buyMax() {
+  const c1 = cost1(S.day);
+  const n = Math.floor(S.money / c1);
+  if (n < 1) { toast('Не хватает денег'); return; }
+  S.money -= n * c1;
+  S.belt[1] += n;
+  const m = autoMerge();
+  toast('Куплено ' + fmt(n) + (m ? ' · сцепилось ×' + m : ''));
+  sfx(m ? 'merge' : 'buy');
+  save();
+}
+function highestBelt() { for (let t = TIERS; t >= 1; t--) if (S.belt[t] > 0) return t; return 0; }
+function highestPrem() { for (let p = PREM_TIERS; p >= 1; p--) if (S.premBelt[p] > 0) return p; return 0; }
+function premTotal() { let n = 0; for (let p = 1; p <= PREM_TIERS; p++) n += S.premBelt[p] || 0; return n; }
+function autoMergePrem() {
+  let merged = 0;
+  for (let p = 1; p < PREM_TIERS; p++) {
+    if (S.premBelt[p] >= 3) { const k = Math.floor(S.premBelt[p] / 3); S.premBelt[p] -= k * 3; S.premBelt[p + 1] += k; merged += k; }
+  }
+  return merged;
+}
+function slotName(sh) { return sh.p ? '★ ' + PREM_NAMES[Math.round(sh.t / PREM_MULT) - 1] : NAMES[sh.t - 1]; }
+function deploy(i) {
+  const hn = highestBelt(), hp = highestPrem();
+  if (!hn && !hp) { toast('В ангаре нет кораблей — купи пачку или скуй премиум'); return; }
+  let p = 0, t = 0;
+  if (hp && hp * PREM_MULT >= hn) { p = hp; t = hp * PREM_MULT; S.premBelt[hp]--; }
+  else { t = hn; S.belt[hn]--; }
+  S.slots[i].t = t; S.slots[i].l = 1; S.slots[i].p = p; S.slots[i].mods = [null, null];
+  autoMerge(); autoMergePrem(); S.sel = i;
+  toast('Развёрнут: ' + slotName(S.slots[i]));
+  sfx('click');
+  save();
+}
+function craftPrem() {
+  if (S.cores < PREM_COST) { toast('Нужно 2 ◈ ядра — их даёт отбитый накат'); return; }
+  S.cores -= PREM_COST; S.premBelt[1]++;
+  const m = autoMergePrem();
+  toast('★ Премиум: ' + PREM_NAMES[0] + (m ? ' · сцепка ×' + m : ''));
+  sfx('merge');
+  save();
+}
+function deployList() {
+  const out = [];
+  for (let t = TIERS; t >= 1; t--) if (S.belt[t] > 0) out.push({ kind: 'n', t: t, count: S.belt[t] });
+  for (let p = PREM_TIERS; p >= 1; p--) if (S.premBelt[p] > 0) out.push({ kind: 'p', t: p * PREM_MULT, count: S.premBelt[p], p: p });
+  out.sort((a, b) => b.t - a.t);
+  return out;
+}
+function entryName(e) { return e.kind === 'p' ? '★ ' + PREM_NAMES[e.p - 1] : NAMES[e.t - 1]; }
+function deployChosen(i, kind, tt) {
+  const slot = S.slots[i];
+  if (!slot || slot.t) { toast('Слот уже занят'); return; }
+  if (kind === 'p') { if (!S.premBelt[tt]) return; S.premBelt[tt]--; slot.t = tt * PREM_MULT; slot.p = 1; }
+  else { if (!S.belt[tt]) return; S.belt[tt]--; slot.t = tt; slot.p = 0; }
+  slot.l = 1; slot.mods = [null, null];
+  autoMerge(); autoMergePrem(); S.sel = i; S.mode = null;
+  toast('Развёрнут: ' + slotName(slot)); sfx('click'); save();
+}
+function tapSlot(i) {
+  if (i >= S.slotsN) { buySlot(); return; }
+  if (!S.slots[i].t) { S.sel = i; S.deploySlot = i; S.mode = 'deploy'; return; }
+  S.sel = (S.sel === i) ? -1 : i;
+}
+function upRate() {
+  if (S.rateLvl >= RATE_MAX) { toast('Конвертер на максимуме'); return; }
+  const c = rateCost(S);
+  if (S.money < c) { toast('Не хватает денег'); return; }
+  S.money -= c; S.rateLvl++; toast('Скорость: ' + fmt(rateNow(S)) + '$/сек'); sfx('upgrade'); save();
+}
+function buySlot() {
+  if (S.slotsN >= MAX_SLOTS) { toast('Все слоты открыты'); return; }
+  const c = slotCost(S);
+  if (S.money < c) { toast('Не хватает денег'); return; }
+  S.money -= c; S.slotsN++; toast('Открыт слот ' + S.slotsN); sfx('upgrade'); save();
+}
+function upgradeSel() {
+  const s = S.slots[S.sel]; if (!s || !s.t) return;
+  if (s.l >= LVL_MAX) { toast('Максимальный уровень'); return; }
+  const c = lvlCost(s.t, s.l);
+  if (S.money < c) { toast('Не хватает денег'); return; }
+  S.money -= c; s.l++; toast('Уровень ' + s.l); sfx('upgrade'); save();
+}
+function sellValue(s) {
+  let inv = 0;
+  for (let l = 1; l < s.l; l++) inv += lvlCost(s.t, l);
+  return Math.floor(inv * 0.5);
+}
+function sellSel() {
+  const s = S.slots[S.sel]; if (!s || !s.t) return;
+  const v = sellValue(s);
+  S.money += v; toast('Продано: +$' + fmt(v)); sfx('coin');
+  s.t = 0; s.l = 0; s.p = 0; s.mods = [null, null]; S.sel = -1; save();
+}
+function hangarSel() {
+  const s = S.slots[S.sel]; if (!s || !s.t) return;
+  const t = s.t, wasP = s.p;
+  if (wasP) S.premBelt[Math.round(t / PREM_MULT)]++; else S.belt[t]++;
+  s.t = 0; s.l = 0; s.p = 0; s.mods = [null, null]; S.sel = -1;
+  autoMerge(); autoMergePrem();
+  toast('Возвращён в ангар: ' + (wasP ? '★ ' + PREM_NAMES[Math.round(t / PREM_MULT) - 1] : NAMES[t - 1]));
+  save();
+}
+function tapDeposit() {
+  if (S.tapT > 0) S.tapCombo = Math.min((S.tapCombo || 0) + 1, TAP_COMBO_MAX + 1);
+  else S.tapCombo = 1;
+  S.tapT = TAP_COMBO_TIME;
+  const mult = tapMult();
+  const portion = Math.min(S.dep, rateNow(S) * TAP_SEC * mult);
+  if (portion < 1) { toast('Бак пуст — подожди, пока корабли накапают'); return; }
+  S.dep -= portion; S.money += portion;
+  toast('Ускорено: +$' + fmt(portion) + (S.tapCombo > 1 ? ' · КОМБО ×' + mult.toFixed(1) : ''));
+  sfx('coin');
+  save();
+}
+function buyRateMax() {
+  let n = 0;
+  while (S.rateLvl < RATE_MAX && S.money >= rateCost(S)) { S.money -= rateCost(S); S.rateLvl++; n++; }
+  if (!n) { toast('Не хватает денег'); return; }
+  toast('Конвертер +' + n + ' ур. → ' + fmt(rateNow(S)) + '$/сек');
+  sfx('upgrade'); save();
+}
+function upBelt() {
+  if ((S.beltLvl || 0) >= BELT_MAX) { toast('Лента на максимуме'); return; }
+  const c = beltCost();
+  if (S.money < c) { toast('Не хватает денег'); return; }
+  S.money -= c; S.beltLvl = (S.beltLvl || 0) + 1;
+  toast('Лента: +25% энергии (×' + beltMult().toFixed(1) + ')');
+  sfx('upgrade'); save();
+}
+function resetTap() {
+  const now = Date.now();
+  if (now - (S._rt || 0) < 2500) { const b = S.best; const tb = S.tab; S = fresh(); S.best = b; S.tab = tb; save(); toast('Прогресс сброшен'); }
+  else { S._rt = now; toast('Нажми ещё раз — сброс'); }
+}
+
+/* ============================================================
+   3D
+   ============================================================ */
+let renderer, camBattle, camHangar, baseRing = null;
+let sceneMenu = null, camMenu = null, menuShip = null, menuKey = '';
+function buildMenuScene() {
+  const sc = new THREE.Scene();
+  sc.fog = new THREE.FogExp2(0x010104, 0.02);
+  addStars(sc); addLights(sc);
+  const p1 = new THREE.PointLight(0x6fd6ff, 0.8, 30, 2); p1.position.set(2.6, 2.4, 3.2); sc.add(p1);
+  const p2 = new THREE.PointLight(0xff8a4d, 0.6, 24, 2); p2.position.set(-2.4, -1.4, 2.4); sc.add(p2);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(1.85, 0.014, 6, 48),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.15, 0.45, 0.8).multiplyScalar(1.2), transparent: true, opacity: 0.85 }));
+  ring.rotation.x = Math.PI / 2; ring.position.y = -0.85; sc.add(ring);
+  const cam = new THREE.PerspectiveCamera(46, 1, 0.1, 800);
+  cam.position.set(0, 1.0, 5.0);
+  cam.lookAt(0, -0.55, 0);
+  addNebula(sc, cam);
+  return { scene: sc, cam: cam };
+}
+function menuTier() {
+  let best = 0;
+  for (let i = 0; i < S.slotsN; i++) { const sl = S.slots[i]; if (sl && sl.t > best) best = sl.t; }
+  for (let t = 1; t <= TIERS; t++) if ((S.belt[t] || 0) > 0) best = Math.max(best, t);
+  for (let p = 1; p <= PREM_TIERS; p++) if ((S.premBelt[p] || 0) > 0) best = Math.max(best, p * PREM_MULT);
+  return best || 24;
+}
+/* флагман — лучший корабль игрока (слоты → лента → премиум-лента); 0 = кораблей нет */
+function flagshipInfo() {
+  let best = 0, prem = false;
+  for (let i = 0; i < S.slotsN; i++) { const sl = S.slots[i]; if (sl && sl.t > best) { best = sl.t; prem = !!sl.p; } }
+  for (let t = 1; t <= TIERS; t++) if ((S.belt[t] || 0) > 0 && t > best) { best = t; prem = false; }
+  for (let p = 1; p <= PREM_TIERS; p++) if ((S.premBelt[p] || 0) > 0 && p * PREM_MULT > best) { best = p * PREM_MULT; prem = true; }
+  return { t: best, prem: prem };
+}
+function syncMenuShip() {
+  if (!sceneMenu) return;
+  const t = menuTier();
+  const lod = SHIP3D.hq[t] ? 'hq' : (SHIP3D.lq[t] ? 'lq' : '');
+  const key = t + ':' + lod;
+  if (key === menuKey) return;
+  menuKey = key;
+  if (menuShip) { sceneMenu.remove(menuShip); menuShip = null; }
+  if (!lod) return;
+  menuShip = buildShipModel(t, lod);
+  if (menuShip) sceneMenu.add(menuShip);
+}
+function onShipsLoaded(lod) {
+  if (lod === 'lq') {
+    for (let i = 0; i < MAX_SLOTS; i++) {
+      if (slotMesh[i]) { sceneBattle.remove(slotMesh[i].group); disposeTree(slotMesh[i].group); slotMesh[i] = null; }
+    }
+    if (hangarView) { hangarView.beltSig = '\u0000'; hangarView.flagSig = '\u0000'; }
+  }
+  menuKey = '';
+}
+let sceneBattle, sceneHangar;
+let hangarView = { camBase: null, look: null, tankFill: null, tankMat: null, convGlow: null, beltGroup: null, beltSig: '' };
+
+/* ---------- ОСМОТР КОРАБЛЯ: отдельная лёгкая сцена, один корабль крупным планом ---------- */
+let sceneView = null, camView = null, viewLight = null, viewFill = null;
+const view = { on: false, list: [], idx: 0, yaw: 0.55, pitch: 0.16, zoom: 1, R: 3, Hh: 2, R0: 3, Hh0: 2, wn: 1, ship: null, drag: false, dragX: 0, dragY: 0, lastDrag: 0 };
+const VIEW_LMAX = 7.2;       /* длина самого крупного корабля (T24) в единицах сцены осмотра */
+const VIEW_ZOOM_MIN = 0.06, VIEW_ZOOM_MAX = 2.2;
+const B_VIEW = { x: 12, y: 166, w: 196, h: 50 };
+const B_VIEWPREV = { x: 12, y: 1030, w: 170, h: 64 };
+const B_VIEWEXIT = { x: 194, y: 1030, w: 332, h: 64 };
+const B_VIEWNEXT = { x: 538, y: 1030, w: 170, h: 64 };
+const B_VIEWZIN = { x: 12, y: 1104, w: 340, h: 56 };
+const B_VIEWZOUT = { x: 368, y: 1104, w: 340, h: 56 };
+
+const LANE_Z_SPAWN = -26, LANE_Z_BASE = 2.2;
+/* враги вылетают из-за верхнего края кадра; корабли открывают огонь, когда враг уже влетел в поле зрения;
+   скорость умножена так, чтобы время «под огнём» осталось как раньше (баланс не меняется) */
+const ENEMY_SPAWN_Z = -88, ENEMY_FIRE_Z = -34;
+/* Профиль скорости ОБЩИЙ для всех типов: подлёт 7 ед/с из-за кадра, при входе в поле боя
+   короткое общее торможение (2.4 с) до 1.4 ед/с и ровный ход. Так как динамика одинакова
+   для всех, интервалы между кораблями сохраняются — поток идёт ровно, без «кучки». */
+const ENEMY_APPROACH_V = 7, ENEMY_STREAM_V = 1.4, ENEMY_BRAKE_T = 2.4;
+/* время под огнём при новой схеме (сек) — для пересчёта hp типов */
+const ENEMY_EXPOSURE = (function () {
+  let z = ENEMY_FIRE_Z, t = 0, b = 0; const dt = 1 / 120;
+  while (z < LANE_Z_BASE) {
+    b = Math.min(1, b + dt / ENEMY_BRAKE_T);
+    const k = 1 - b;
+    z += (ENEMY_STREAM_V + (ENEMY_APPROACH_V - ENEMY_STREAM_V) * k * k * k) * dt;
+    t += dt;
+  }
+  return t;
+})();
+const SLOT_POS = [];
+for (let i = 0; i < MAX_SLOTS; i++) {
+  const col = i % 4, row = Math.floor(i / 4);
+  SLOT_POS.push({ x: row === 0 ? -4.4 : 4.4, z: -20 + col * 5.6 });
+}
+
+const pads = [];
+const slotMesh = [];
+const enemyMeshes = new Map();
+const tracers = [];
+
+function addLights(scene) {
+  if (ENV_TEX) scene.environment = ENV_TEX;
+  scene.add(new THREE.HemisphereLight(0xbfd8ff, 0x101a2c, 0.18));
+  const key = new THREE.DirectionalLight(0xf2f6ff, 1.0); key.position.set(-10, 18, 8); scene.add(key);
+  const rim = new THREE.DirectionalLight(0x86a8ff, 0.45); rim.position.set(9, 6, -14); scene.add(rim);
+  const warm = new THREE.DirectionalLight(0xffd9b0, 0.2); warm.position.set(4, 10, 14); scene.add(warm);
+  return { key, rim };
+}
+function buildEnvMap() {
+  /* окружение для металла: кубическая карта из канвасов (тёмный градиент + яркие блики, как world-свет в Cycles) */
+  function face(top, bot, spots) {
+    const c = document.createElement('canvas'); c.width = c.height = 64;
+    const g = c.getContext('2d');
+    const gr = g.createLinearGradient(0, 0, 0, 64); gr.addColorStop(0, top); gr.addColorStop(1, bot);
+    g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+    for (const sp of (spots || [])) {
+      const rg = g.createRadialGradient(sp[0], sp[1], 0, sp[0], sp[1], sp[2]);
+      rg.addColorStop(0, sp[3]); rg.addColorStop(1, 'rgba(0,0,0,0)');
+      g.fillStyle = rg; g.fillRect(0, 0, 64, 64);
+    }
+    return c;
+  }
+  const faces = [
+    face('#0a1220', '#05080f', [[48, 14, 22, 'rgba(255,255,255,1)']]),
+    face('#060a14', '#03050a'),
+    face('#16263f', '#0a1626'),
+    face('#04060c', '#020306'),
+    face('#0c1626', '#070c16', [[14, 30, 26, 'rgba(120,180,255,0.85)']]),
+    face('#080e18', '#04070c', [[40, 40, 20, 'rgba(255,170,90,0.7)']])
+  ];
+  const t = new THREE.CubeTexture(faces);
+  t.needsUpdate = true;
+  t.encoding = THREE.sRGBEncoding;
+  return t;
+}
+let glowTex = null, ENV_TEX = null;
+function makeGlowTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  gr.addColorStop(0, 'rgba(255,255,255,0.95)');
+  gr.addColorStop(0.3, 'rgba(255,255,255,0.45)');
+  gr.addColorStop(0.65, 'rgba(255,255,255,0.12)');
+  gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+let nebulaTex = null, starMat = null;
+const starU = { time: { value: 0 }, px: { value: 1 }, flow: { value: 0 } };
+const STAR_BAND = (function () { const v = [0.55, 0.62, -0.56], l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; })();
+function makeNebulaTex() {
+  /* клочковатая туманность: много мягких пятен разной плотности + гашение к краям */
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, 256, 256);
+  let seed = 4242;
+  const rnd = function () { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  for (let i = 0; i < 170; i++) {
+    const x = 24 + rnd() * 208, y = 24 + rnd() * 208, r = 8 + rnd() * 44;
+    const a = 0.025 + rnd() * 0.09;
+    const rg = g.createRadialGradient(x, y, 0, x, y, r);
+    rg.addColorStop(0, 'rgba(255,255,255,' + a.toFixed(3) + ')');
+    rg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = rg; g.fillRect(0, 0, 256, 256);
+  }
+  g.globalCompositeOperation = 'destination-in';
+  const m = g.createRadialGradient(128, 128, 46, 128, 128, 128);
+  m.addColorStop(0, 'rgba(255,255,255,1)'); m.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = m; g.fillRect(0, 0, 256, 256);
+  return new THREE.CanvasTexture(c);
+}
+function addNebula(sc, cam) {
+  /* туманности на разной глубине вдоль оси взгляда камеры сцены: ближние облака цветнее, дальние — дымка */
+  if (!nebulaTex) nebulaTex = makeNebulaTex();
+  cam.updateMatrixWorld(true);
+  const dir = new THREE.Vector3(); cam.getWorldDirection(dir);
+  const right = new THREE.Vector3().crossVectors(dir, new THREE.Vector3(0, 1, 0)).normalize();
+  const up = new THREE.Vector3().crossVectors(right, dir).normalize();
+  const cp = cam.position;
+  const defs = [
+    { t: 190, rx: -62, ry: -72, sx: 165, sy: 150, rot: 0.35, c: [0.075, 0.020, 0.125], o: 0.85 },
+    { t: 215, rx: 78, ry: 62, sx: 180, sy: 160, rot: -0.55, c: [0.110, 0.016, 0.028], o: 0.80 },
+    { t: 270, rx: 10, ry: -30, sx: 220, sy: 170, rot: 1.45, c: [0.020, 0.013, 0.040], o: 0.45 },
+    { t: 310, rx: -30, ry: 60, sx: 330, sy: 250, rot: 0.9, c: [0.012, 0.024, 0.048], o: 0.45 },
+    { t: 350, rx: 40, ry: -70, sx: 300, sy: 230, rot: 2.1, c: [0.010, 0.015, 0.032], o: 0.50 }
+  ];
+  for (const d of defs) {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(d.sx, d.sy), new THREE.MeshBasicMaterial({
+      map: nebulaTex, color: new THREE.Color(d.c[0], d.c[1], d.c[2]), transparent: true, opacity: d.o,
+      blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+    m.position.copy(cp).addScaledVector(dir, d.t).addScaledVector(right, d.rx).addScaledVector(up, d.ry);
+    m.quaternion.copy(cam.quaternion); m.rotateZ(d.rot);
+    sc.add(m);
+  }
+  /* полоса «млечного пути» — по той же плоскости, где сгущены звёзды */
+  const bn = new THREE.Vector3(STAR_BAND[0], STAR_BAND[1], STAR_BAND[2]);
+  const line = new THREE.Vector3().crossVectors(bn, dir);
+  let phi = 0.5;
+  if (line.lengthSq() > 1e-4) { line.normalize(); phi = Math.atan2(line.dot(up), line.dot(right)); }
+  const band = new THREE.Mesh(new THREE.PlaneGeometry(760, 170), new THREE.MeshBasicMaterial({
+    map: nebulaTex, color: new THREE.Color(0.014, 0.020, 0.038), transparent: true, opacity: 0.45,
+    blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+  band.position.copy(cp).addScaledVector(dir, 300);
+  band.quaternion.copy(cam.quaternion); band.rotateZ(phi);
+  sc.add(band);
+}
+function getStarMat() {
+  if (starMat) return starMat;
+  starMat = new THREE.ShaderMaterial({
+    uniforms: starU,
+    vertexShader: [
+      'attribute float aSize; attribute vec3 aColor; attribute float aPhase; attribute float aSpike;',
+      'uniform float time; uniform float px; uniform float flow;',
+      'varying vec3 vCol; varying float vTw; varying float vSpike;',
+      'void main() {',
+      '  float a = time * 0.0035; float ca = cos(a), sa = sin(a);',
+      '  vec3 p = vec3(position.x * ca - position.z * sa, position.y, position.x * sa + position.z * ca);',
+      '  p.z = mod(p.z + flow, 640.0) - 320.0;',
+      '  vec4 mv = modelViewMatrix * vec4(p, 1.0);',
+      '  vCol = aColor; vSpike = aSpike;',
+      '  vTw = 0.78 + 0.22 * sin(time * (0.6 + aPhase * 1.3) + aPhase * 41.0);',
+      '  gl_PointSize = aSize * px * (1.0 + aSpike * 2.4);',
+      '  gl_Position = projectionMatrix * mv;',
+      '}'
+    ].join('\n'),
+    fragmentShader: [
+      'varying vec3 vCol; varying float vTw; varying float vSpike;',
+      'void main() {',
+      '  vec2 d = gl_PointCoord - 0.5; float r = length(d) * 2.0;',
+      '  if (r > 1.0) discard;',
+      '  float core = exp(-r * r * 13.0);',
+      '  float halo = exp(-r * r * 3.0) * 0.22;',
+      '  float a = core + halo;',
+      '  if (vSpike > 0.5) {',
+      '    float sx = exp(-abs(d.x) * 110.0) * exp(-abs(d.y) * 6.0);',
+      '    float sy = exp(-abs(d.y) * 110.0) * exp(-abs(d.x) * 6.0);',
+      '    a += (sx + sy) * 0.5;',
+      '  }',
+      '  a *= smoothstep(1.0, 0.70, r);',
+      '  gl_FragColor = vec4(vCol * a * vTw, 1.0);',
+      '}'
+    ].join('\n'),
+    transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: true, toneMapped: false
+  });
+  return starMat;
+}
+function addStarLayer(scene, o) {
+  const n = o.n;
+  const pos = new Float32Array(n * 3), col = new Float32Array(n * 3), sz = new Float32Array(n), ph = new Float32Array(n), sp = new Float32Array(n);
+  const bn = STAR_BAND;
+  let ux = -bn[2], uy = 0, uz = bn[0]; const ul = Math.hypot(ux, uy, uz); ux /= ul; uz /= ul;
+  const vx = bn[1] * uz - bn[2] * uy, vy = bn[2] * ux - bn[0] * uz, vz = bn[0] * uy - bn[1] * ux;
+  const TINT = [[0.66, 0.80, 1.00], [0.80, 0.88, 1.00], [1.00, 0.97, 0.92], [1.00, 0.84, 0.62], [1.00, 0.58, 0.36]];
+  const TP = [0.26, 0.28, 0.24, 0.14, 0.08];
+  function gauss() { return (Math.random() + Math.random() + Math.random() - 1.5) / 0.75; }
+  for (let i = 0; i < n; i++) {
+    let dx, dy, dz;
+    if (Math.random() < o.band) {
+      const th = Math.random() * Math.PI * 2, g = gauss() * o.sig;
+      dx = Math.cos(th) * ux + Math.sin(th) * vx + g * bn[0];
+      dy = Math.cos(th) * uy + Math.sin(th) * vy + g * bn[1];
+      dz = Math.cos(th) * uz + Math.sin(th) * vz + g * bn[2];
+    } else {
+      let guard = 0;
+      do {
+        const th = Math.random() * Math.PI * 2, ph0 = Math.acos(2 * Math.random() - 1);
+        dx = Math.sin(ph0) * Math.cos(th); dy = Math.cos(ph0); dz = Math.sin(ph0) * Math.sin(th);
+        guard++;
+      } while (guard < 24 && Math.random() > 0.18 + 0.82 * (0.5 + 0.5 * Math.tanh((Math.sin(dx * 2.6 + 0.9) * Math.cos(dz * 3.1 - 0.4) + 0.8 * Math.sin(dy * 3.4 + 1.7)) * 1.25)));
+    }
+    const l = Math.hypot(dx, dy, dz) || 1;
+    const r = o.rmin + Math.random() * (o.rmax - o.rmin);
+    pos[i * 3] = dx / l * r; pos[i * 3 + 1] = dy / l * r + 6; pos[i * 3 + 2] = dz / l * r - 40;
+    const u = Math.random();
+    const b = o.bmin + (o.bmax - o.bmin) * u * u;
+    sz[i] = o.smin + (o.smax - o.smin) * (0.35 * u + 0.65 * u * u);
+    let ti = 0, acc = 0; const tr = Math.random();
+    for (ti = 0; ti < TP.length - 1; ti++) { acc += TP[ti]; if (tr < acc) break; }
+    const t = TINT[ti];
+    col[i * 3] = t[0] * b; col[i * 3 + 1] = t[1] * b; col[i * 3 + 2] = t[2] * b;
+    ph[i] = Math.random();
+    sp[i] = (o.spike && Math.random() < o.spike) ? 1 : 0;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('aColor', new THREE.BufferAttribute(col, 3));
+  g.setAttribute('aSize', new THREE.BufferAttribute(sz, 1));
+  g.setAttribute('aPhase', new THREE.BufferAttribute(ph, 1));
+  g.setAttribute('aSpike', new THREE.BufferAttribute(sp, 1));
+  const pts = new THREE.Points(g, getStarMat());
+  pts.frustumCulled = false;
+  scene.add(pts);
+}
+function addStars(scene) {
+  /* звёзды — круглые шейдерные точки с гало и мерцанием, слои по глубине + редкие яркие с лучами;
+     распределение неравномерное (полоса «млечного пути» + пустоты), чтобы небо не выглядело «обрызганным» */
+  addStarLayer(scene, { n: 1700, rmin: 230, rmax: 330, smin: 1.5, smax: 2.1, bmin: 0.30, bmax: 0.75, band: 0.50, sig: 0.12, spike: 0 });
+  addStarLayer(scene, { n: 750, rmin: 150, rmax: 230, smin: 1.8, smax: 2.6, bmin: 0.45, bmax: 1.05, band: 0.32, sig: 0.14, spike: 0 });
+  addStarLayer(scene, { n: 200, rmin: 95, rmax: 150, smin: 2.2, smax: 3.2, bmin: 0.60, bmax: 1.30, band: 0.20, sig: 0.17, spike: 0 });
+  addStarLayer(scene, { n: 70, rmin: 95, rmax: 330, smin: 3.0, smax: 4.2, bmin: 1.00, bmax: 1.80, band: 0.25, sig: 0.15, spike: 0.65 });
+  /* почти чёрный холодный вакуум (радиус больше, чем у туманностей, но меньше far-плоскости камер) */
+  scene.add(new THREE.Mesh(new THREE.SphereGeometry(600, 24, 16), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.0019, 0.0021, 0.0028), side: THREE.BackSide, fog: false })));
+}
+
+/* --- материалы/геометрии корабля (общие) --- */
+let shipGeo, wingGeo, podGeo, glowGeo, enemyGeo;
+
+/* ---------- 3D-модели кораблей (shipyard): LQ для ангара/боя, HQ для главного экрана ---------- */
+const SHIP3D = { lq: {}, hq: {} };
+/* ---------- ОЩУЩЕНИЕ ПОЛЁТА В БОЮ: инверсионные следы + ливень звёзд ---------- */
+let trailTex = null, warpLines = null;
+function makeTrailTex() {
+  if (trailTex) return trailTex;
+  const c = document.createElement('canvas'); c.width = 32; c.height = 128;
+  const g = c.getContext('2d');
+  const gr = g.createLinearGradient(0, 0, 0, 128);
+  gr.addColorStop(0, 'rgba(255,255,255,0.95)');
+  gr.addColorStop(0.22, 'rgba(255,255,255,0.55)');
+  gr.addColorStop(0.6, 'rgba(255,255,255,0.18)');
+  gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 32, 128);
+  g.globalCompositeOperation = 'destination-in';
+  const gh = g.createLinearGradient(0, 0, 32, 0);
+  gh.addColorStop(0, 'rgba(0,0,0,0)'); gh.addColorStop(0.5, 'rgba(0,0,0,1)'); gh.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = gh; g.fillRect(0, 0, 32, 128);
+  trailTex = new THREE.CanvasTexture(c);
+  return trailTex;
+}
+function makeTrail(w, len, color, back) {
+  /* «инверсионный след»: плоскость, яркая у сопла и гаснущая вдали;
+     back=true — тянется в -Z (враги летят в +Z), иначе в +Z */
+  const geo = new THREE.PlaneGeometry(w, len);
+  geo.rotateX(back ? Math.PI / 2 : -Math.PI / 2);
+  geo.translate(0, 0, back ? -len / 2 : len / 2);
+  const mat = new THREE.MeshBasicMaterial({ map: makeTrailTex(), color: new THREE.Color(color).multiplyScalar(1.7),
+    transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false });
+  const m = new THREE.Mesh(geo, mat);
+  m.renderOrder = 3;
+  return m;
+}
+function makeWarpLines() {
+  /* ближние «штрихи скорости»: короткие линии, летящие мимо камеры к +Z */
+  const N = 110, items = [];
+  for (let i = 0; i < N; i++) {
+    items.push({ x: (Math.random() * 2 - 1) * 30, y: -6 + Math.random() * 30, z: -150 + Math.random() * 165, len: 2.5 + Math.random() * 4.5, sp: 0.7 + Math.random() * 0.9 });
+  }
+  const pos = new Float32Array(N * 6), col = new Float32Array(N * 6);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  const mat = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+  const l = new THREE.LineSegments(geo, mat);
+  l.frustumCulled = false;
+  l.userData = { items: items, pos: pos, col: col };
+  warpLines = l;
+  return l;
+}
+function updateFlight(dt) {
+  /* звёзды «текут» мимо камеры: в бою корабли как будто летят вперёд */
+  const fl = 24 + Math.min(26, S.day * 1.4);
+  starU.flow.value = (starU.flow.value + fl * dt) % 640;
+  if (!warpLines) return;
+  const it = warpLines.userData, pos = it.pos, col = it.col;
+  const spd = 20 + Math.min(40, S.day * 1.8);
+  for (let i = 0; i < it.items.length; i++) {
+    const s = it.items[i];
+    s.z += spd * s.sp * dt;
+    if (s.z > 18) { s.z = -150 - Math.random() * 30; s.x = (Math.random() * 2 - 1) * 30; s.y = -6 + Math.random() * 30; }
+    const k = i * 6, ln = s.len * (0.6 + spd * 0.035);
+    pos[k] = s.x; pos[k + 1] = s.y; pos[k + 2] = s.z;
+    pos[k + 3] = s.x; pos[k + 4] = s.y; pos[k + 5] = s.z - ln;
+    const a = 0.25 + 0.7 * Math.max(0, Math.min(1, (s.z + 110) / 120));
+    col[k] = 0.42 * a; col[k + 1] = 0.68 * a; col[k + 2] = 1.05 * a;
+    col[k + 3] = 0.06 * a; col[k + 4] = 0.1 * a; col[k + 5] = 0.16 * a;
+  }
+  warpLines.geometry.attributes.position.needsUpdate = true;
+  warpLines.geometry.attributes.color.needsUpdate = true;
+}
+window.SHIP3D_ADD = function (lod, map) { for (const k in map) SHIP3D[lod][+k] = map[k]; };
+const shipGeomCache = {}, shipMatsCache = {};
+function s3dB64i16(s) { const t = atob(s), u = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) u[i] = t.charCodeAt(i); return new Int16Array(u.buffer); }
+function s3dB64idx(s, u32) { const t = atob(s), u = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) u[i] = t.charCodeAt(i); return u32 ? new Uint32Array(u.buffer) : new Uint16Array(u.buffer); }
+function shipMatsFor(t, d) {
+  /* палитра как в shipyard.py (Cycles): броня тёмная, неон/сопла — HDR (>1), тонмаппинг в композите */
+  const key = t + '|' + d.c[0] + '|' + d.c[1] + '|' + (d.c[2] || '');
+  if (shipMatsCache[key]) return shipMatsCache[key];
+  const body = new THREE.Color(d.c[0]), acc = new THREE.Color(d.c[1]), sec = new THREE.Color(d.c[2] || d.c[0]);
+  const armorC = body.clone().multiplyScalar(0.34);
+  const darkC = body.clone().multiplyScalar(0.13);
+  const trimC = sec.clone().multiplyScalar(1.25).add(body.clone().multiplyScalar(0.22));
+  /* неон: убираем белёсую примесь, нормализуем тон и задаём HDR-яркость —
+     после ACES получается яркий насыщенный цвет, а не белёсая линия */
+  function neonC(c, k) {
+    const m = Math.min(c.r, c.g, c.b);
+    const v = new THREE.Color(Math.max(0, c.r - m * 0.92), Math.max(0, c.g - m * 0.92), Math.max(0, c.b - m * 0.92));
+    const mx = Math.max(v.r, v.g, v.b, 1e-4);
+    return v.multiplyScalar(k / mx);
+  }
+  shipMatsCache[key] = [
+    new THREE.MeshStandardMaterial({ color: armorC, metalness: 0.58, roughness: 0.50, flatShading: true, envMapIntensity: 0.9 }),
+    new THREE.MeshStandardMaterial({ color: darkC, metalness: 0.65, roughness: 0.62, flatShading: true, envMapIntensity: 0.7 }),
+    new THREE.MeshStandardMaterial({ color: trimC, metalness: 0.75, roughness: 0.40, flatShading: true, envMapIntensity: 1.0 }),
+    new THREE.MeshBasicMaterial({ color: neonC(acc, 2.0) }),
+    new THREE.MeshBasicMaterial({ color: neonC(acc, 0.7) }),
+    new THREE.MeshBasicMaterial({ color: neonC(new THREE.Color(1.0, 0.42, 0.12), 2.6) })
+  ];
+  return shipMatsCache[key];
+}
+function shipGeomFor(t, d, tag) {
+  const key = tag + ':' + t;
+  if (shipGeomCache[key]) return shipGeomCache[key];
+  const q = s3dB64i16(d.p), k = d.k / 32767;
+  const pos = new Float32Array(q.length);
+  let minY = 1e9, maxY = -1e9;
+  for (let i = 0; i < q.length; i++) { const v = q[i] * k; pos[i] = v; if (i % 3 === 1) { if (v < minY) minY = v; if (v > maxY) maxY = v; } }
+  const g = new THREE.BufferGeometry();
+  g.userData.minY = minY; g.userData.maxY = maxY;
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(q.length), 3));
+  g.setIndex(new THREE.BufferAttribute(s3dB64idx(d.i, d.u), 1));
+  for (let i = 0; i < d.r.length; i++) g.addGroup(d.r[i][0], d.r[i][1], d.r[i][2]);
+  g.computeBoundingSphere();
+  shipGeomCache[key] = g;
+  return g;
+}
+function shipScale(t, mode) {
+  if (mode === 'battle') return (0.85 + 0.16 * t) * 0.80;   /* T1=0.8 … T24=3.75 — чтобы корабли помещались в пунктирные круги */
+  if (mode === 'hangar') return 0.50 + 0.09 * t;   /* T1=0.6 … T24=2.7 */
+  if (mode === 'flag')   return 2.6 + 0.36 * t;    /* флагман на пьедестале */
+  return 2.25;                                     /* главный экран (hq) */
+}
+function buildShipModel(t, lod, mode) {
+  const d = SHIP3D[lod][t];
+  if (!d) return null;
+  const geo = shipGeomFor(t, d, lod);
+  const mesh = new THREE.Mesh(geo, shipMatsFor(t, d));
+  mesh.userData.shared = true;
+  const g = new THREE.Group();
+  const sc = shipScale(t, mode || (lod === 'hq' ? 'menu' : 'hangar'));
+  mesh.scale.setScalar(sc);
+  mesh.position.y = (mode === 'menu') ? 0 : -(geo.userData.minY || 0) * sc;
+  g.add(mesh);
+  g.userData.tier = t; g.userData.scale = sc;
+  return g;
+}
+function buildShip(t, lod, mode) {
+  const m = buildShipModel(t, lod || 'lq', mode);
+  if (m) return m;
+  return buildShipPrim(t);
+}
+function buildShipPrim(t) {
+  const g = new THREE.Group();
+  const col = tierHex(t);
+  const s = 0.72 + t * 0.055;
+  const hullMat = new THREE.MeshStandardMaterial({ color: col, metalness: 0.92, roughness: 0.24, emissive: col, emissiveIntensity: 0.16 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x0b1420, metalness: 0.9, roughness: 0.35 });
+
+  const body = new THREE.Mesh(shipGeo, hullMat);
+  body.scale.set(s, s, s); body.rotation.x = -Math.PI / 2; body.position.y = 0.55; g.add(body);
+
+  const wing = new THREE.Mesh(wingGeo, darkMat);
+  wing.scale.set(s, s, s); wing.position.set(0, 0.55, 0.35 * s); g.add(wing);
+
+  const fin = new THREE.Mesh(new THREE.BoxGeometry(0.1 * s, 0.55 * s, 0.5 * s), hullMat);
+  fin.position.set(0, 0.9 * s, 0.55 * s); g.add(fin);
+
+  const eng = new THREE.Mesh(glowGeo, new THREE.MeshBasicMaterial({ color: 0xffb066 }));
+  eng.scale.setScalar(0.8 + t * 0.03); eng.position.set(0, 0.55, 0.85 * s); g.add(eng);
+  const eng2 = new THREE.Mesh(glowGeo, new THREE.MeshBasicMaterial({ color: 0x9fe0ff }));
+  eng2.scale.setScalar(0.5 + t * 0.02); eng2.position.set(0, 0.55, 0.95 * s); g.add(eng2);
+
+  for (const sx of [-1, 1]) {
+    const pod = new THREE.Mesh(podGeo, hullMat);
+    pod.position.set(sx * 0.72 * s, 0.55, 0.15 * s); pod.scale.setScalar(1 + t * 0.05); g.add(pod);
+  }
+  return g;
+}
+function disposeTree(root) {
+  root.traverse(o => {
+    if (o.isMesh && !(o.userData && o.userData.shared)) { o.geometry && o.geometry.dispose && o.geometry.dispose(); if (o.material && o.material.dispose) o.material.dispose(); }
+  });
+}
+
+/* --- сцена БОЯ --- */
+function makeDashedRingGeo(radius, width, dashes, duty, segs) {
+  /* плоское кольцо из дуг-штрихов в плоскости XY (лицом к камере, z = 0) */
+  const pos = [], idx = [];
+  const step = Math.PI * 2 / dashes, arc = step * duty;
+  for (let d = 0; d < dashes; d++) {
+    const a0 = d * step;
+    for (let k = 0; k < segs; k++) {
+      const a = a0 + arc * k / segs, b = a0 + arc * (k + 1) / segs;
+      const r0 = radius - width / 2, r1 = radius + width / 2;
+      const base = pos.length / 3;
+      pos.push(Math.cos(a) * r0, Math.sin(a) * r0, 0, Math.cos(a) * r1, Math.sin(a) * r1, 0,
+               Math.cos(b) * r0, Math.sin(b) * r0, 0, Math.cos(b) * r1, Math.sin(b) * r1, 0);
+      idx.push(base, base + 2, base + 1, base + 1, base + 2, base + 3);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  return g;
+}
+function makeDashedLineGeo(x, z0, z1, w, dash, gap) {
+  const pos = [], idx = [];
+  for (let z = z0; z < z1; z += dash + gap) {
+    const z2 = Math.min(z + dash, z1);
+    const b = pos.length / 3;
+    pos.push(x - w, 0, z, x + w, 0, z, x - w, 0, z2, x + w, 0, z2);
+    idx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  return g;
+}
+function makeSlotRing() {
+  /* слот: пунктирный неоновый круг + внутреннее кольцо + мягкое свечение под кораблём */
+  const grp = new THREE.Group();
+  const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.15, 0.4, 0.7), transparent: true, opacity: 0.9,
+    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const mat2 = mat.clone(); mat2.opacity = 0.7;
+  const outer = new THREE.Mesh(makeDashedRingGeo(1.0, 0.05, 26, 0.55, 3), mat);
+  const inner = new THREE.Mesh(makeDashedRingGeo(0.78, 0.022, 13, 0.35, 2), mat2);
+  grp.add(outer); grp.add(inner);
+  const glowMat = new THREE.MeshBasicMaterial({ map: glowTex, color: new THREE.Color(0.04, 0.12, 0.24), transparent: true,
+    opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const glow = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 2.6), glowMat);
+  glow.position.z = -0.02; grp.add(glow);
+  grp.userData = { mat: mat, mat2: mat2, glowMat: glowMat, inner: inner, outer: outer };
+  return grp;
+}
+function shipRingRadius(g) {
+  /* радиус круга вокруг корабля: макс. отклонение вершин от оси взгляда (в плоскости экрана), в мировых единицах */
+  const dir = new THREE.Vector3(); camBattle.getWorldDirection(dir);
+  const bx = new THREE.Box3().setFromObject(g); const c = new THREE.Vector3(); bx.getCenter(c);
+  let rmax = 0; const v = new THREE.Vector3();
+  g.updateMatrixWorld(true);
+  g.traverse(function (o) {
+    if (!o.isMesh) return;
+    if (o.userData && o.userData.trail) return;   /* след не учитываем в радиусе кольца */
+    const pos = o.geometry.attributes.position, m = o.matrixWorld;
+    const step = Math.max(1, Math.floor(pos.count / 1500));
+    for (let k = 0; k < pos.count; k += step) {
+      v.set(pos.getX(k), pos.getY(k), pos.getZ(k)).applyMatrix4(m).sub(c);
+      v.addScaledVector(dir, -v.dot(dir));
+      const r = v.length(); if (r > rmax) rmax = r;
+    }
+  });
+  return { r: rmax * 1.13, cy: c.y };
+}
+function buildBattleScene() {
+  const sc = new THREE.Scene();
+  sc.fog = new THREE.FogExp2(0x010104, 0.007);
+  addStars(sc); addLights(sc);
+  const baseL = new THREE.PointLight(0x58c8ff, 1.1, 44, 2); baseL.position.set(0, 3.0, 3.4); sc.add(baseL);
+  const warm = new THREE.PointLight(0xff8a4d, 0.6, 26, 2); warm.position.set(0, 2.0, -24); sc.add(warm);
+
+  /* станция-база (в глубине сцены) */
+  const bg = new THREE.Group();
+  const core = new THREE.Mesh(new THREE.CylinderGeometry(1.35, 1.7, 1.1, 24),
+    new THREE.MeshStandardMaterial({ color: 0x18283e, metalness: 0.85, roughness: 0.35 }));
+  core.position.y = 0.55; bg.add(core);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(2.2, 0.045, 8, 64),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.30, 0.70, 1.05).multiplyScalar(1.5) }));
+  ring.rotation.x = Math.PI / 2; ring.position.y = 1.25; bg.add(ring); baseRing = ring;
+  const ring2 = new THREE.Mesh(new THREE.TorusGeometry(1.7, 0.03, 8, 48),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.18, 0.42, 0.8).multiplyScalar(1.0) }));
+  ring2.rotation.x = Math.PI / 2; ring2.position.y = 1.25; bg.add(ring2);
+  const spire = new THREE.Mesh(new THREE.ConeGeometry(0.32, 2.0, 8),
+    new THREE.MeshStandardMaterial({ color: 0x1d3d66, metalness: 0.9, roughness: 0.25, emissive: 0x2b8ad6, emissiveIntensity: 0.5 }));
+  spire.position.y = 2.1; bg.add(spire);
+  const bglow = new THREE.Mesh(new THREE.PlaneGeometry(5, 5), new THREE.MeshBasicMaterial({
+    map: glowTex, color: new THREE.Color(0.02, 0.05, 0.10), transparent: true, opacity: 0.45,
+    blending: THREE.AdditiveBlending, depthWrite: false }));
+  bglow.rotation.x = -Math.PI / 2; bglow.position.y = 0.02; bg.add(bglow);
+  bg.position.set(0, 0, LANE_Z_BASE + 2.0); sc.add(bg);
+
+  /* слоты — пунктирные неоновые круги в космосе */
+  for (let i = 0; i < MAX_SLOTS; i++) {
+    const g = makeSlotRing();
+    g.position.set(SLOT_POS[i].x, 0.9, SLOT_POS[i].z);
+    sc.add(g); pads.push(g);
+  }
+
+  const cam = new THREE.PerspectiveCamera(55, 1, 0.1, 800);
+  cam.position.set(0, 13.5, 12.5);
+  cam.lookAt(0, 0.6, -7);
+  addNebula(sc, cam);
+  sc.add(makeWarpLines());
+  return { scene: sc, cam: cam };
+}
+
+/* --- сцена АНГАРА (слияние) --- */
+function buildHangarScene() {
+  const sc = new THREE.Scene();
+  sc.fog = new THREE.FogExp2(0x010104, 0.018);
+  addStars(sc); addLights(sc);
+
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(28, 0.6, 26), new THREE.MeshStandardMaterial({ color: 0x081120, metalness: 0.5, roughness: 0.55 }));
+  floor.position.set(0, -0.3, -3); sc.add(floor);
+
+  /* разметка-сетка */
+  const grid = new THREE.GridHelper(28, 14, 0x1d4a7a, 0x0d2138);
+  grid.position.set(0, 0.02, -1); sc.add(grid);
+
+  /* БАК ДЕПОЗИТА (слева): стеклянный цилиндр + светящееся содержимое */
+  const tankG = new THREE.Group();
+  const glass = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.5, 4.2, 24, 1, true),
+    new THREE.MeshStandardMaterial({ color: 0x8fd0ff, transparent: true, opacity: 0.16, metalness: 0.3, roughness: 0.1, side: THREE.DoubleSide }));
+  glass.position.y = 2.1; tankG.add(glass);
+  const fillGeo = new THREE.CylinderGeometry(1.32, 1.32, 1, 20);
+  fillGeo.translate(0, 0.5, 0);
+  const fillMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.31, 0.82, 1.0).multiplyScalar(1.0) });
+  const fill = new THREE.Mesh(fillGeo, fillMat);
+  fill.position.y = 0.05; fill.scale.y = 0.1; tankG.add(fill);
+  const rimT = new THREE.Mesh(new THREE.TorusGeometry(1.55, 0.06, 8, 40), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.35, 0.85, 1.2).multiplyScalar(1.3) }));
+  rimT.rotation.x = Math.PI / 2; rimT.position.y = 4.25; tankG.add(rimT);
+  tankG.position.set(-10.2, 0, 4.6); sc.add(tankG);
+
+  /* КОНВЕРТЕР (справа) */
+  const convG = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 1.9, 2.4, 20),
+    new THREE.MeshStandardMaterial({ color: 0x14304f, metalness: 0.9, roughness: 0.3, emissive: 0x0a2a47, emissiveIntensity: 0.7 }));
+  body.position.y = 1.2; convG.add(body);
+  const coreG = new THREE.Mesh(new THREE.SphereGeometry(0.6, 16, 12), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.4, 0.95, 0.65).multiplyScalar(1.5) }));
+  coreG.position.y = 2.7; convG.add(coreG);
+  const ring2 = new THREE.Mesh(new THREE.TorusGeometry(1.3, 0.05, 8, 36), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.4, 0.95, 0.65).multiplyScalar(1.0) }));
+  ring2.rotation.x = Math.PI / 2; ring2.position.y = 2.6; convG.add(ring2);
+  convG.position.set(10.2, 0, 4.6); sc.add(convG);
+
+  /* труба-поток от танка к конвертеру */
+  const pipe = new THREE.Mesh(new THREE.BoxGeometry(18.5, 0.12, 0.3), new THREE.MeshBasicMaterial({ color: 0x1c4f73 }));
+  pipe.position.set(0, 0.35, 5.4); sc.add(pipe);
+
+  /* площадка премиум-кораблей (ближний ряд, отдельно от обычных) */
+  const premPad = new THREE.Mesh(new THREE.BoxGeometry(20, 0.08, 2.4),
+    new THREE.MeshStandardMaterial({ color: 0x3a2410, metalness: 0.5, roughness: 0.5, emissive: 0xff8a3d, emissiveIntensity: 0.16 }));
+  premPad.position.set(0, 0.02, 7.2); sc.add(premPad);
+
+  /* группа кораблей ленты (перестраивается при изменении ангара) */
+  const beltGroup = new THREE.Group(); sc.add(beltGroup);
+
+  /* ГЛАВНЫЙ ПЬЕДЕСТАЛ ФЛАГМАНА (в глубине, над лентой) */
+  const flagG = new THREE.Group();
+  const FLAG_Z = -11.4, FLAG_TOP = 2.56;
+  const pedMat = new THREE.MeshStandardMaterial({ color: 0x0d2038, metalness: 0.85, roughness: 0.32, emissive: 0x0a2440, emissiveIntensity: 0.45 });
+  const pedBase = new THREE.Mesh(new THREE.CylinderGeometry(1.7, 2.0, 0.55, 28), pedMat); pedBase.position.y = 0.275; flagG.add(pedBase);
+  const pedCol = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.95, 2.0, 20), pedMat); pedCol.position.y = 1.45; flagG.add(pedCol);
+  const pedTop = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.3, 0.24, 28), pedMat); pedTop.position.y = FLAG_TOP; flagG.add(pedTop);
+  const pedRing = new THREE.Mesh(new THREE.TorusGeometry(1.55, 0.045, 8, 48), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.5, 0.9, 1.3).multiplyScalar(1.5) }));
+  pedRing.rotation.x = Math.PI / 2; pedRing.position.y = FLAG_TOP + 0.15; flagG.add(pedRing);
+  const pedRing2 = new THREE.Mesh(new THREE.TorusGeometry(1.92, 0.04, 8, 48), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.2, 0.5, 0.85).multiplyScalar(1.0) }));
+  pedRing2.rotation.x = Math.PI / 2; pedRing2.position.y = 0.58; flagG.add(pedRing2);
+  const pedBeam = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 0.82, 4.4, 24, 1, true),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.3, 0.7, 1.0), transparent: true, opacity: 0.07, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+  pedBeam.position.y = FLAG_TOP + 2.25; flagG.add(pedBeam);
+  const pedLight = new THREE.PointLight(0x6fd6ff, 1.2, 26, 2); pedLight.position.set(0, FLAG_TOP + 1.6, 0.8); flagG.add(pedLight);
+  const flagShip = new THREE.Group(); flagShip.position.y = FLAG_TOP + 0.4; flagG.add(flagShip);
+  flagG.position.set(0, 0, FLAG_Z);
+  sc.add(flagG);
+
+  const cam = new THREE.PerspectiveCamera(60, 1, 0.1, 800);
+  cam.position.set(0, 23, 33);
+  cam.lookAt(0, 1.2, 2.5);
+  addNebula(sc, cam);
+
+  return {
+    scene: sc, cam: cam, camBase: cam.position.clone(), look: new THREE.Vector3(0, 1.2, 2.5),
+    tankFill: fill, tankMat: fillMat, convGlow: coreG, beltGroup: beltGroup, beltSig: '',
+    flagG: flagG, flagShip: flagShip, flagBeam: pedBeam, flagSig: '', flagTier: 0, flagPrem: false, flagZ: FLAG_Z, flagTop: FLAG_TOP, flagScale: 0
+  };
+}
+
+/* ---------- bloom HDR: сцена в линейном HDR -> порог 1.0 -> размытие -> ACES + sRGB ---------- */
+let bl = null;
+function initBloom() {
+  /* HDR-таргет: HalfFloat в WebGL2 (иначе 8 бит обрежут неон до 1.0 и bloom не сработает) */
+  const hdr = !!(renderer.capabilities.isWebGL2 || renderer.extensions.has('EXT_color_buffer_half_float'));
+  const rtType = hdr ? THREE.HalfFloatType : THREE.UnsignedByteType;
+  const opt = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: rtType };
+  const rtScene = new THREE.WebGLRenderTarget(4, 4, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: rtType, depthBuffer: true, stencilBuffer: false });
+  const rtA = new THREE.WebGLRenderTarget(4, 4, Object.assign({ depthBuffer: false }, opt));
+  const rtB = new THREE.WebGLRenderTarget(4, 4, Object.assign({ depthBuffer: false }, opt));
+  const vs = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+  const brightMat = new THREE.ShaderMaterial({
+    uniforms: { tDiffuse: { value: null }, thr: { value: 1.0 } },
+    vertexShader: vs,
+    fragmentShader: 'uniform sampler2D tDiffuse; uniform float thr; varying vec2 vUv; void main(){ vec3 c = texture2D(tDiffuse, vUv).rgb; vec3 e = max(c - thr, 0.0); e = min(e, vec3(10.0)); gl_FragColor = vec4(e, 1.0); }',
+    depthTest: false, depthWrite: false, toneMapped: false
+  });
+  const blurMat = new THREE.ShaderMaterial({
+    uniforms: { tDiffuse: { value: null }, dir: { value: new THREE.Vector2(1, 0) } },
+    vertexShader: vs,
+    fragmentShader: 'uniform sampler2D tDiffuse; uniform vec2 dir; varying vec2 vUv; void main(){ vec3 s = texture2D(tDiffuse, vUv).rgb * 0.227027; s += (texture2D(tDiffuse, vUv + dir * 1.384615).rgb + texture2D(tDiffuse, vUv - dir * 1.384615).rgb) * 0.316216; s += (texture2D(tDiffuse, vUv + dir * 3.230769).rgb + texture2D(tDiffuse, vUv - dir * 3.230769).rgb) * 0.070270; gl_FragColor = vec4(s, 1.0); }',
+    depthTest: false, depthWrite: false, toneMapped: false
+  });
+  const compMat = new THREE.ShaderMaterial({
+    uniforms: { tScene: { value: null }, tBloom: { value: null }, strength: { value: 0.42 }, exposure: { value: 1.15 } },
+    vertexShader: vs,
+    fragmentShader: [
+      'uniform sampler2D tScene; uniform sampler2D tBloom; uniform float strength; uniform float exposure; varying vec2 vUv;',
+      'vec3 rrt(vec3 v){ vec3 a = v * (v + 0.0245786) - 0.000090537; vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081; return a / b; }',
+      'vec3 aces(vec3 c){',
+      '  c *= exposure / 0.6; return clamp(rrt(c), 0.0, 1.0);',
+      '}',
+      'void main(){ vec3 c = texture2D(tScene, vUv).rgb + texture2D(tBloom, vUv).rgb * strength;',
+      '  vec2 q = (vUv - 0.5) * vec2(1.0, 1.7778); float vig = 1.0 - smoothstep(0.30, 1.05, length(q)); c *= mix(0.45, 1.0, vig);',
+      '  c = aces(c); c = pow(c, vec3(1.0 / 2.2)); gl_FragColor = vec4(c, 1.0); }'
+    ].join('\n'),
+    depthTest: false, depthWrite: false, toneMapped: false
+  });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), compMat);
+  mesh.frustumCulled = false;
+  const qscene = new THREE.Scene(); qscene.add(mesh);
+  bl = { rtScene: rtScene, rtA: rtA, rtB: rtB, cam: new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1),
+         mesh: mesh, scene: qscene, brightMat: brightMat, blurMat: blurMat, compMat: compMat, bw: 4, bh: 4, hdr: hdr };
+  if (!hdr) bl.brightMat.uniforms.thr.value = 0.72;
+  resizeBloom();
+}
+function resizeBloom() {
+  if (!bl || !renderer) return;
+  const pr = renderer.getPixelRatio();
+  const w = Math.max(2, Math.floor(W * pr)), h = Math.max(2, Math.floor(H * pr));
+  bl.rtScene.setSize(w, h);
+  const bw = Math.max(2, Math.floor(w / 2)), bh = Math.max(2, Math.floor(h / 2));
+  bl.rtA.setSize(bw, bh); bl.rtB.setSize(bw, bh);
+  bl.bw = bw; bl.bh = bh;
+}
+function renderScene(scene, cam) {
+  if (!bl) { renderer.render(scene, cam); return; }
+  /* сцена -> rtScene в линейном HDR (без тонмаппинга и без sRGB) */
+  const tm = renderer.toneMapping;
+  renderer.toneMapping = THREE.NoToneMapping;
+  renderer.setRenderTarget(bl.rtScene);
+  renderer.render(scene, cam);
+  renderer.toneMapping = tm;
+  renderer.setRenderTarget(null);
+  /* яркостный проход: только то, что ярче 1.0 (HDR-неон, сопла, стекло) */
+  bl.brightMat.uniforms.tDiffuse.value = bl.rtScene.texture;
+  bl.mesh.material = bl.brightMat;
+  renderer.setRenderTarget(bl.rtA);
+  renderer.render(bl.scene, bl.cam);
+  /* размытие: H -> V, два прохода для широкого ореола */
+  for (let it = 0; it < 1; it++) {
+    bl.blurMat.uniforms.tDiffuse.value = bl.rtA.texture;
+    bl.blurMat.uniforms.dir.value.set(1 / bl.bw, 0);
+    bl.mesh.material = bl.blurMat;
+    renderer.setRenderTarget(bl.rtB);
+    renderer.render(bl.scene, bl.cam);
+    bl.blurMat.uniforms.tDiffuse.value = bl.rtB.texture;
+    bl.blurMat.uniforms.dir.value.set(0, 1 / bl.bh);
+    bl.mesh.material = bl.blurMat;
+    renderer.setRenderTarget(bl.rtA);
+    renderer.render(bl.scene, bl.cam);
+  }
+  /* композит: сцена + свечение -> ACES -> sRGB */
+  bl.compMat.uniforms.tScene.value = bl.rtScene.texture;
+  bl.compMat.uniforms.tBloom.value = bl.rtA.texture;
+  bl.compMat.uniforms.exposure.value = renderer.toneMappingExposure;
+  bl.mesh.material = bl.compMat;
+  renderer.setRenderTarget(null);
+  renderer.render(bl.scene, bl.cam);
+}
+
+function initGL() {
+  renderer = new THREE.WebGLRenderer({ canvas: glc, antialias: true, powerPreference: 'high-performance' });
+  renderer.setClearColor(0x02030a, 1);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.15;
+  renderer.outputEncoding = THREE.sRGBEncoding;
+
+  shipGeo = new THREE.ConeGeometry(0.5, 1.7, 8);
+  wingGeo = new THREE.BoxGeometry(1.5, 0.08, 0.5);
+  podGeo = new THREE.SphereGeometry(0.16, 10, 8);
+  glowGeo = new THREE.SphereGeometry(0.2, 10, 8);
+  enemyGeo = new THREE.OctahedronGeometry(0.72, 0);
+
+  glowTex = makeGlowTex();
+  ENV_TEX = buildEnvMap();
+
+  const b = buildBattleScene(); sceneBattle = b.scene; camBattle = b.cam;
+  const h = buildHangarScene(); sceneHangar = h.scene; camHangar = h.cam; hangarView = h;
+  const m = buildMenuScene(); sceneMenu = m.scene; camMenu = m.cam;
+  for (const ld of [['ships_lq.js', 'lq']]) {
+    const el = document.createElement('script');
+    el.src = ld[0];
+    el.onload = function () { onShipsLoaded(ld[1]); };
+    document.head.appendChild(el);
+  }
+
+  /* трассеры (сцена боя) */
+  for (let i = 0; i < 28; i++) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+    const m = new THREE.LineBasicMaterial({ color: new THREE.Color(0.6, 0.95, 1.1).multiplyScalar(2.4), transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+    const line = new THREE.Line(g, m); line.frustumCulled = false; line.visible = false;
+    sceneBattle.add(line);
+    tracers.push({ line: line, life: 0 });
+  }
+  initBloom();
+}
+
+/* ---------- синхронизация мешей ---------- */
+function syncBattleSlots() {
+  for (let i = 0; i < MAX_SLOTS; i++) {
+    const s = S.slots[i];
+    const want = (i < S.slotsN && s.t > 0) ? s.t : 0;
+    const cur = slotMesh[i];
+    if (cur && cur.tier !== want) { sceneBattle.remove(cur.group); disposeTree(cur.group); slotMesh[i] = null; }
+    if (want && !slotMesh[i]) {
+      const g = buildShip(want, 'lq', 'battle');
+      g.updateMatrixWorld(true);
+      let trail = null;
+      const bx = new THREE.Box3().setFromObject(g);   /* в локальных координатах группы (она в 0) */
+      if (isFinite(bx.max.z)) {
+        const dd = SHIP3D.lq[want];
+        const tc = dd ? new THREE.Color(dd.c[1] || dd.c[0]) : new THREE.Color(0x66ccff);
+        const tl = Math.max(2.4, (bx.max.z - bx.min.z) * 0.95);
+        const tw = Math.max(0.26, (bx.max.x - bx.min.x) * 0.20);
+        trail = makeTrail(tw, tl, tc, false);
+        trail.userData.trail = true;
+        trail.position.set(0, (bx.max.y - bx.min.y) * 0.55, bx.max.z - 0.04);
+        g.add(trail);
+      }
+      g.position.set(SLOT_POS[i].x, 0.42, SLOT_POS[i].z);
+      sceneBattle.add(g);
+      const rr = shipRingRadius(g);
+      slotMesh[i] = { group: g, tier: want, ringR: rr.r, ringY: rr.cy, baseY: 0.42, ph: i * 1.7, trail: trail };
+    }
+  }
+  for (let i = 0; i < MAX_SLOTS; i++) {
+    const active = i < S.slotsN;
+    const wt = S.slots[i].t || 0;
+    const rg = pads[i];
+    if (!rg || !rg.userData) continue;
+    const sm = slotMesh[i];
+    const R = sm ? sm.ringR : 0.85;
+    rg.scale.set(R, R, R);
+    rg.position.set(SLOT_POS[i].x, sm ? sm.ringY : 0.9, SLOT_POS[i].z);
+    let c1 = [0.04, 0.09, 0.16], c2 = [0.025, 0.055, 0.10], gl = 0.05, op = 0.30;
+    if (active) {
+      if (S.sel === i) { c1 = [0.60, 1.35, 1.9]; c2 = [0.38, 0.9, 1.3]; gl = 0.45; op = 1.0; }
+      else if (wt) { c1 = [0.045, 0.08, 0.13]; c2 = [0.03, 0.05, 0.085]; gl = 0.0; op = 0.20; }   /* корабль есть — кольцо едва заметно */
+      else { c1 = [0.50, 0.95, 1.45]; c2 = [0.32, 0.60, 0.95]; gl = 0.40; op = 1.0; }              /* пустой слот — яркий круг */
+    }
+    rg.userData.mat.color.setRGB(c1[0], c1[1], c1[2]); rg.userData.mat.opacity = op;
+    rg.userData.mat2.color.setRGB(c2[0], c2[1], c2[2]); rg.userData.mat2.opacity = op * 0.8;
+    rg.userData.glowMat.color.setRGB(c1[0] * 0.22, c1[1] * 0.22, c1[2] * 0.22);
+    rg.userData.glowMat.opacity = gl;
+  }
+}
+function syncHangar() {
+  const sig = S.belt.join(',') + '|' + S.premBelt.join(',');
+  if (sig !== hangarView.beltSig) {
+    hangarView.beltSig = sig;
+    if (hangarView.beltGroup) {
+      while (hangarView.beltGroup.children.length) { const c = hangarView.beltGroup.children.pop(); disposeTree(c); }
+    }
+    let idx = 0;
+    for (let t = TIERS; t >= 1 && idx < 48; t--) {
+      const cnt = Math.min(S.belt[t] || 0, 2);
+      for (let k = 0; k < cnt && idx < 48; k++) {
+        const c = idx % 8, r = Math.floor(idx / 8);
+        const g = buildShip(t, 'lq', 'hangar');
+        g.position.set(-8.4 + c * 2.4, 0.08, -7.8 + r * 2.5);
+        g.rotation.y = Math.PI;
+        hangarView.beltGroup.add(g);
+        idx++;
+      }
+    }
+    /* премиум-корабли — отдельный ближний ряд на золотой площадке (до 12 мест) */
+    let idxp = 0;
+    for (let pp = PREM_TIERS; pp >= 1; pp--) {
+      const cntp = Math.min(S.premBelt[pp] || 0, 2);
+      for (let k = 0; k < cntp && idxp < 12; k++) {
+        const g = buildShip(pp * PREM_MULT, 'lq', 'hangar');
+        g.position.set(-8.8 + idxp * 1.6, 0.1, 7.2);
+        g.rotation.y = Math.PI;
+        hangarView.beltGroup.add(g);
+        idxp++;
+      }
+    }
+  }
+  /* флагман на главном пьедестале */
+  const fi = flagshipInfo();
+  const fsig = fi.t + ':' + (fi.prem ? 1 : 0);
+  if (fsig !== hangarView.flagSig) {
+    hangarView.flagSig = fsig; hangarView.flagTier = fi.t; hangarView.flagPrem = fi.prem;
+    if (hangarView.flagShip) {
+      while (hangarView.flagShip.children.length) { const c = hangarView.flagShip.children.pop(); disposeTree(c); }
+    }
+    hangarView.flagScale = fi.t ? shipScale(fi.t, 'flag') : 0;
+    if (hangarView.flagBeam) { const bk = Math.max(1, hangarView.flagScale * 0.14); hangarView.flagBeam.scale.set(bk, 1, bk); }
+    if (fi.t) {
+      const fg = buildShip(fi.t, 'lq', 'flag');
+      if (fg) { fg.rotation.y = Math.PI; hangarView.flagShip.add(fg); }
+    }
+  }
+  /* бак депозита: заполнение = сколько энергии лежит */
+  const cap = Math.max(50, rateNow(S) * 20);
+  const f = Math.max(0.03, Math.min(1, S.dep / cap));
+  hangarView.tankFill.scale.y = 4.1 * f;
+  if (f > 0.02) hangarView.tankFill.material.color.setRGB(0.31, 0.82, 1.0); else hangarView.tankFill.material.color.setRGB(0.13, 0.22, 0.31);
+  const pulse = 0.6 + Math.sin(Date.now() * 0.004) * 0.25;
+  hangarView.convGlow.material.color.setRGB(0.49 * pulse * 1.5, 0.94 * pulse * 1.5, 0.69 * pulse * 1.5);
+}
+
+/* ---------- ВРАГИ: простые корабли, состав зависит от волны ---------- */
+const ENEMY_KINDS = {
+  scout:   { hp: 0.70, spd: 1.50, size: 0.78, rew: 0.85, leak: 1, name: 'Ищейка',     col: 0xff6a2a, glow: 0xffb060 },
+  frigate: { hp: 1.20, spd: 1.05, size: 1.00, rew: 1.25, leak: 1, name: 'Рейдер',     col: 0xd81c3c, glow: 0xff5a7a },
+  heavy:   { hp: 2.20, spd: 0.68, size: 1.35, rew: 2.40, leak: 2, name: 'Броненосец', col: 0x9a2a1a, glow: 0xff7a3a },
+  boss:    { hp: 8.00, spd: 0.60, size: 1.55, rew: 5.00, leak: 3, name: 'Матка роя',  col: 0x5a2408, glow: 0xffb070 }
+};
+const WAVE_THEMES = ['Рой ищеек', 'Смешанный налёт', 'Линия рейдеров', 'Броненосцы и рой'];
+function mulberry32(a) {
+  return function () {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const enemyMatCache = {}, enemyModelCache = {};
+function enemyMats(kind) {
+  if (enemyMatCache[kind]) return enemyMatCache[kind];
+  const K = ENEMY_KINDS[kind];
+  const b = new THREE.Color(K.col), gl = new THREE.Color(K.glow);
+  enemyMatCache[kind] = {
+    hull: new THREE.MeshStandardMaterial({ color: b.clone().multiplyScalar(0.55), metalness: 0.45, roughness: 0.55, flatShading: true, emissive: b, emissiveIntensity: 0.45 }),
+    dark: new THREE.MeshStandardMaterial({ color: b.clone().multiplyScalar(0.18), metalness: 0.5, roughness: 0.6, flatShading: true }),
+    glow: new THREE.MeshBasicMaterial({ color: gl.clone().multiplyScalar(2.4) })
+  };
+  return enemyMatCache[kind];
+}
+function buildEnemyModel(kind) {
+  const M = enemyMats(kind);
+  const g = new THREE.Group();
+  const add = function (geo, mat, x, y, z, rx, ry, rz) {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x || 0, y || 0, z || 0);
+    m.rotation.set(rx || 0, ry || 0, rz || 0);
+    g.add(m); return m;
+  };
+  const cone = function (r, len, segs) {
+    const q = new THREE.ConeGeometry(r, len, segs);
+    q.rotateY(Math.PI / segs); q.rotateX(Math.PI / 2);  /* нос — в +Z (на базу/игрока) */
+    return q;
+  };
+  if (kind === 'scout') {
+    add(cone(0.40, 1.55, 4), M.hull, 0, 0, 0.10);
+    add(new THREE.BoxGeometry(0.42, 0.30, 0.55), M.hull, 0, 0, -0.62);
+    add(new THREE.BoxGeometry(0.95, 0.06, 0.32), M.dark, 0, 0.02, -0.42, 0, 0, 0.18);
+    add(new THREE.BoxGeometry(0.95, 0.06, 0.32), M.dark, 0, 0.02, -0.42, 0, 0, -0.18);
+    add(new THREE.BoxGeometry(0.07, 0.30, 0.5), M.hull, 0, 0.22, -0.55);
+    add(new THREE.SphereGeometry(0.11, 8, 6), M.glow, 0.15, 0, -0.95);
+    add(new THREE.SphereGeometry(0.11, 8, 6), M.glow, -0.15, 0, -0.95);
+    add(new THREE.SphereGeometry(0.07, 8, 6), M.glow, 0, 0, 0.82);
+  } else if (kind === 'frigate') {
+    add(cone(0.50, 2.35, 4), M.hull, 0, 0, 0.22);
+    add(new THREE.BoxGeometry(0.62, 0.40, 0.9), M.hull, 0, 0, -0.95);
+    add(new THREE.BoxGeometry(1.65, 0.08, 0.5), M.dark, 0, 0, -0.6);
+    add(new THREE.BoxGeometry(0.28, 0.26, 1.5), M.dark, 0.68, 0, -0.35);
+    add(new THREE.BoxGeometry(0.28, 0.26, 1.5), M.dark, -0.68, 0, -0.35);
+    add(cone(0.17, 0.7, 4), M.hull, 0.68, 0, 0.5);
+    add(cone(0.17, 0.7, 4), M.hull, -0.68, 0, 0.5);
+    add(new THREE.BoxGeometry(0.08, 0.46, 0.8), M.hull, 0, 0.34, -0.62);
+    add(new THREE.SphereGeometry(0.14, 8, 6), M.glow, 0.2, 0, -1.38);
+    add(new THREE.SphereGeometry(0.14, 8, 6), M.glow, -0.2, 0, -1.38);
+    add(new THREE.SphereGeometry(0.07, 8, 6), M.glow, 0.68, 0, -1.08);
+    add(new THREE.SphereGeometry(0.07, 8, 6), M.glow, -0.68, 0, -1.08);
+  } else if (kind === 'heavy') {
+    add(new THREE.BoxGeometry(0.82, 0.50, 2.1), M.hull, 0, 0, -0.1);
+    add(cone(0.40, 1.0, 4), M.hull, 0, 0, 1.35);
+    add(new THREE.BoxGeometry(1.5, 0.12, 1.25), M.dark, 0, 0.28, -0.15);
+    add(new THREE.BoxGeometry(1.5, 0.12, 1.25), M.dark, 0, -0.28, -0.15);
+    add(new THREE.BoxGeometry(0.34, 0.46, 1.6), M.dark, 0.62, 0, -0.3);
+    add(new THREE.BoxGeometry(0.34, 0.46, 1.6), M.dark, -0.62, 0, -0.3);
+    add(new THREE.BoxGeometry(0.34, 0.26, 0.42), M.hull, 0, 0.42, 0.2);
+    add(new THREE.SphereGeometry(0.13, 8, 6), M.glow, 0.62, 0, -1.14);
+    add(new THREE.SphereGeometry(0.13, 8, 6), M.glow, -0.62, 0, -1.14);
+    add(new THREE.SphereGeometry(0.16, 8, 6), M.glow, 0.22, 0, -1.18);
+    add(new THREE.SphereGeometry(0.16, 8, 6), M.glow, -0.22, 0, -1.18);
+    add(new THREE.SphereGeometry(0.09, 8, 6), M.glow, 0, 0.1, 1.82);
+  } else {  /* boss — «Матка роя» */
+    add(cone(0.78, 3.0, 6), M.hull, 0, 0, 0.35);
+    add(new THREE.BoxGeometry(1.05, 0.62, 1.5), M.hull, 0, 0, -1.3);
+    add(new THREE.BoxGeometry(2.5, 0.14, 0.9), M.dark, 0, 0.06, -1.05, 0, 0, 0.12);
+    add(new THREE.BoxGeometry(2.5, 0.14, 0.9), M.dark, 0, 0.06, -1.05, 0, 0, -0.12);
+    add(cone(0.34, 1.5, 4), M.dark, 1.15, 0, 0.25);
+    add(cone(0.34, 1.5, 4), M.dark, -1.15, 0, 0.25);
+    add(new THREE.BoxGeometry(0.5, 0.5, 1.9), M.hull, 1.15, 0, -0.6);
+    add(new THREE.BoxGeometry(0.5, 0.5, 1.9), M.hull, -1.15, 0, -0.6);
+    add(new THREE.BoxGeometry(0.12, 0.7, 1.1), M.hull, 0, 0.55, -0.7);
+    add(new THREE.SphereGeometry(0.2, 8, 6), M.glow, 0.32, 0, -2.02);
+    add(new THREE.SphereGeometry(0.2, 8, 6), M.glow, -0.32, 0, -2.02);
+    add(new THREE.SphereGeometry(0.16, 8, 6), M.glow, 1.15, 0, -1.55);
+    add(new THREE.SphereGeometry(0.16, 8, 6), M.glow, -1.15, 0, -1.55);
+    add(new THREE.SphereGeometry(0.12, 8, 6), M.glow, 0.45, 0.12, 1.05);
+    add(new THREE.SphereGeometry(0.12, 8, 6), M.glow, -0.45, 0.12, 1.05);
+    add(new THREE.SphereGeometry(0.12, 8, 6), M.glow, 0, 0.2, 1.55);
+  }
+  return g;
+}
+function enemyModel(kind) {
+  if (!enemyModelCache[kind]) enemyModelCache[kind] = buildEnemyModel(kind);
+  const K = ENEMY_KINDS[kind];
+  const g = enemyModelCache[kind].clone(true);
+  const s = K.size;
+  g.scale.setScalar(s);
+  /* инверсионный след тянется назад (-Z): враг летит в +Z */
+  const L = (kind === 'boss' ? 6.5 : kind === 'heavy' ? 4.8 : kind === 'frigate' ? 3.6 : 2.9);
+  const sw = kind === 'boss' ? 2.2 : 1;
+  const trail = makeTrail(0.30 * sw, L, K.glow, true);
+  trail.userData.trail = true;
+  trail.position.set(0, 0, -(kind === 'boss' ? 2.1 : kind === 'heavy' ? 1.25 : kind === 'frigate' ? 1.42 : 0.98));
+  g.add(trail);
+  g.userData.kind = kind; g.userData.trail = trail;
+  return g;
+}
+
+/* ---------- волна ---------- */
+function makeWave(day) {
+  const N = dayN(day), boss = (day % 5 === 0);
+  const rnd = mulberry32(day * 7919 + 13);
+  const th = day % 4;
+  const plan = [];
+  for (let i = 0; i < N; i++) {
+    let k = 'scout';
+    if (th === 1) k = rnd() < 0.55 ? 'scout' : 'frigate';
+    else if (th === 2) k = rnd() < 0.65 ? 'frigate' : 'scout';
+    else if (th === 3) k = (i % 3 === 1 && rnd() < 0.6) ? 'heavy' : (rnd() < 0.35 ? 'frigate' : 'scout');
+    plan.push(k);
+  }
+  if (boss) plan[Math.floor(N / 2)] = 'boss';
+  return { t: 0, i: 0, N: N, boss: boss, enemies: [], gap: (DAY_LEN - 2) / N, plan: plan,
+           name: boss ? 'Накат: Матка роя' : WAVE_THEMES[th] };
+}
+function spawnEnemy(w) {
+  const kind = (w.plan && w.plan[w.i]) || 'scout';
+  const K = ENEMY_KINDS[kind] || ENEMY_KINDS.scout;
+  const isBoss = kind === 'boss';
+  /* hp пересчитан пропорционально времени под огнём (раньше оно было 28.2 / spd типа) */
+  const hpK = ENEMY_EXPOSURE * K.spd / 28.2;
+  const hp = dayHP(S.day) * K.hp * hpK * (isBoss ? 1 : (0.85 + Math.random() * 0.3));
+  const big = kind === 'heavy' || isBoss;
+  const e = { z: ENEMY_SPAWN_Z, x: (Math.random() * 2 - 1) * (big ? 1.25 : 0.85), hp: hp, max: hp,
+              boss: isBoss, kind: kind, rew: K.rew, leak: K.leak, brake: 0,
+              ph: Math.random() * 6.28, mesh: null };
+
+  const m = enemyModel(kind);
+  m.position.set(e.x, 0.9, e.z);
+  sceneBattle.add(m);
+  e.mesh = m; enemyMeshes.set(e, m);
+  w.enemies.push(e);
+}
+function killEnemyMesh(e) {
+  if (e.mesh) {
+    const tr = e.mesh.userData && e.mesh.userData.trail;
+    if (tr) { tr.geometry.dispose(); tr.material.dispose(); }
+    sceneBattle.remove(e.mesh); enemyMeshes.delete(e); e.mesh = null;
+  }
+}
+function clearEnemies() {
+  for (const [e, m] of enemyMeshes) {
+    const tr = m.userData && m.userData.trail;
+    if (tr) { tr.geometry.dispose(); tr.material.dispose(); }
+    sceneBattle.remove(m);
+  }
+  enemyMeshes.clear();
+}
+function addTracer(x1, y1, z1, x2, y2, z2) {
+  let t = null;
+  for (const p of tracers) if (p.life <= 0) { t = p; break; }
+  if (!t) t = tracers[0];
+  const a = t.line.geometry.attributes.position;
+  a.setXYZ(0, x1, y1, z1); a.setXYZ(1, x2, y2, z2); a.needsUpdate = true;
+  t.life = 0.12; t.line.visible = true; t.line.material.opacity = 1;
+}
+
+/* ---------- обновление ---------- */
+function update(dt) {
+  if (S.toastT > 0) S.toastT -= dt;
+  if (S.tapT > 0) { S.tapT -= dt; if (S.tapT <= 0) { S.tapT = 0; S.tapCombo = 0; } }
+  if (S.over) return;
+
+  /* энергия с кораблей в ангаре → в бак депозита → конвертер отдаёт в деньги */
+  S.energy += beltSum(eRate) * reactorMult() * beltMult() * dt;
+  if (S.energy > 0) { S.dep += S.energy; S.energy = 0; }
+  if (S.dep > 0) { const c = Math.min(S.dep, rateNow(S) * dt); S.dep -= c; S.money += c; }
+
+  /* щит базы от кораблей-щитов */
+  const shN = shieldShips();
+  if (shN > 0 && S.shield < SHIELD_MAX) {
+    S.shieldAcc += shN * dt / SHIELD_TIME;
+    if (S.shieldAcc >= 1) { const add = Math.floor(S.shieldAcc); S.shieldAcc -= add; S.shield = Math.min(SHIELD_MAX, S.shield + add); }
+  }
+
+  if (!S.wave) { if (S.pauseT > 0) { S.pauseT -= dt; return; } S.wave = makeWave(S.day); return; }
+  const w = S.wave;
+  w.t += dt;
+
+  while (w.i < w.N && w.t >= w.i * w.gap) { spawnEnemy(w); w.i++; }
+
+  for (const e of w.enemies) {
+    if (e.z < ENEMY_FIRE_Z) e.z += ENEMY_APPROACH_V * dt;
+    else {
+      e.brake = Math.min(1, (e.brake || 0) + dt / ENEMY_BRAKE_T);
+      const kb = 1 - e.brake;
+      e.z += (ENEMY_STREAM_V + (ENEMY_APPROACH_V - ENEMY_STREAM_V) * kb * kb * kb) * dt;
+    }
+    e.x += Math.sin(w.t * 1.7 + e.ph) * 0.12 * dt;
+    if (e.mesh) {
+      e.mesh.position.set(e.x, 0.9 + Math.sin(w.t * 2.6 + e.ph) * 0.11, e.z);
+      e.mesh.rotation.y = Math.sin(w.t * 1.15 + e.ph) * 0.18;
+      e.mesh.rotation.z = Math.sin(w.t * 1.9 + e.ph * 1.3) * 0.15;
+      e.mesh.rotation.x = Math.sin(w.t * 2.3 + e.ph) * 0.06;
+      const tr = e.mesh.userData && e.mesh.userData.trail;
+      if (tr) tr.material.opacity = 0.42 + Math.sin(w.t * 6 + e.ph) * 0.12;
+    }
+  }
+
+  for (let i = 0; i < S.slotsN; i++) {
+    const s = S.slots[i];
+    if (!s.t) continue;
+    let tgt = null;
+    for (const e of w.enemies) if (e.z >= ENEMY_FIRE_Z && (!tgt || e.z > tgt.z)) tgt = e;
+    if (tgt) {
+      s._cd = (s._cd || 0) - dt;
+      if (s._cd <= 0) {
+        const intv = 0.5 / modRateMult(s);
+        s._cd = intv;
+        tgt.hp -= effDps(s) * intv;
+        addTracer(SLOT_POS[i].x, 0.7, SLOT_POS[i].z, tgt.x, 0.95, tgt.z);
+        sfx('shot');
+      }
+    }
+  }
+
+  const alive = [];
+  for (const e of w.enemies) {
+    if (e.hp <= 0) { S.money += killRew(S.day) * (e.rew || 1); if (e.boss) { S.cores += 1; toast('Накат отбит: +1 ◈ ядро'); sfx('core'); } killEnemyMesh(e); continue; }
+    if (e.z >= LANE_Z_BASE) {
+      let dmg = e.leak || 1;
+      if (S.shield > 0) {
+        const absorbed = Math.min(S.shield, dmg);
+        S.shield -= absorbed; dmg -= absorbed;
+        if (dmg <= 0) { toast('Щит поглотил прорыв (−' + absorbed + ')'); sfx('shield'); killEnemyMesh(e); continue; }
+        toast('Щит поглотил ' + absorbed + ', −' + dmg + ' целостности'); sfx('shield');
+      } else {
+        toast(e.boss ? 'Накат прорвался: −3 целостности' : (e.kind === 'heavy' ? 'Броненосец прорвался: −2 целостности' : '−1 целостность')); sfx('leak');
+      }
+      S.hp -= dmg;
+      killEnemyMesh(e); continue;
+    }
+    alive.push(e);
+  }
+  w.enemies = alive;
+
+  for (const t of tracers) {
+    if (t.life > 0) { t.life -= dt; t.line.material.opacity = Math.max(0, t.life / 0.12); if (t.life <= 0) t.line.visible = false; }
+  }
+
+  if (S.hp <= 0) { S.hp = 0; S.over = true; clearEnemies(); sfx('over'); save(); return; }
+
+  if (w.i >= w.N && w.enemies.length === 0) {
+    if (S.day % 5 === 0) gainModule();
+    S.wave = null; S.day++;
+    if (S.day > S.best) S.best = S.day;
+    S.pauseT = 1.2; save();
+  }
+}
+
+/* ============================================================
+   UI-ОВЕРЛЕЙ
+   ============================================================ */
+function statBox(x, label, value, color) {
+  uctx.textAlign = 'left'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = '#5d7a99'; uctx.font = '12px sans-serif'; uctx.fillText(label, x, 22);
+  uctx.fillStyle = color; uctx.font = 'bold 21px sans-serif'; uctx.fillText(value, x, 52);
+}
+function drawHud() {
+  uctx.fillStyle = 'rgba(6,13,26,.9)'; uctx.fillRect(0, 0, VW, 96);
+  uctx.fillStyle = '#0f2540'; uctx.fillRect(0, 94, VW, 2);
+  uctx.textAlign = 'left'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = '#9fe0ff'; uctx.font = 'bold 30px sans-serif'; uctx.fillText('ДЕНЬ ' + S.day, 14, 30);
+  uctx.fillStyle = '#5d7a99'; uctx.font = '13px sans-serif'; uctx.fillText('рекорд ' + S.best, 14, 60);
+  statBox(148, 'ДЕНЬГИ', '$' + fmt(S.money), '#ffd166');
+  statBox(292, 'ДОХОД', fmt(rateNow(S)) + '/сек', '#8ef0c0');
+  statBox(415, 'БАК ⚡', fmt(S.dep), '#9fe0ff');
+  statBox(535, 'ЯДРА ◈', String(S.cores), '#c79bff');
+  statBox(618, 'БАЗА 🛡' + S.shield, S.hp + '/20', S.hp <= 6 ? '#ff5c6e' : '#dfe9f5');
+
+  const w = S.wave;
+  const prog = w ? Math.min(1, w.t / DAY_LEN) : 0;
+  uctx.fillStyle = '#0e1e36'; rr(uctx, 14, 80, 692, 8, 4); uctx.fill();
+  uctx.fillStyle = '#3fa9ff'; rr(uctx, 14, 80, Math.max(8, 692 * prog), 8, 4); uctx.fill();
+  if (w) {
+    uctx.fillStyle = '#ff7a8a'; uctx.font = 'bold 15px sans-serif'; uctx.textAlign = 'right';
+    uctx.fillText('Ткачей: ' + (w.enemies.length + (w.N - w.i)), 700, 16);
+  }
+}
+
+function btn(r, title, sub, col, dim) {
+  rr(uctx, r.x, r.y, r.w, r.h, 14);
+  uctx.fillStyle = dim ? 'rgba(8,16,30,.85)' : 'rgba(10,22,42,.9)'; uctx.fill();
+  uctx.strokeStyle = dim ? '#22374f' : col; uctx.lineWidth = 2.5; uctx.stroke();
+  uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = dim ? '#3f5876' : col;
+  const big = r.h >= 62 ? 19 : 16;
+  uctx.font = 'bold ' + big + 'px sans-serif';
+  uctx.fillText(title, r.x + r.w / 2, r.y + (sub ? r.h / 2 - 10 : r.h / 2));
+  if (sub) { uctx.fillStyle = '#6c8db3'; uctx.font = '13px sans-serif'; uctx.fillText(sub, r.x + r.w / 2, r.y + r.h / 2 + 12); }
+}
+function tabBtn(r, title, active, col, badge) {
+  rr(uctx, r.x, r.y, r.w, r.h, 12);
+  uctx.fillStyle = active ? 'rgba(24,54,92,.96)' : 'rgba(8,16,30,.88)'; uctx.fill();
+  uctx.strokeStyle = active ? col : '#1c3049'; uctx.lineWidth = active ? 3 : 2; uctx.stroke();
+  uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = active ? col : '#5d7a99'; uctx.font = 'bold 20px sans-serif';
+  uctx.fillText(title, r.x + r.w / 2, r.y + r.h / 2 - (badge ? 8 : 0));
+  if (badge) { uctx.fillStyle = '#6c8db3'; uctx.font = '12px sans-serif'; uctx.fillText(badge, r.x + r.w / 2, r.y + r.h / 2 + 12); }
+}
+
+function drawTabs() {
+  const w = S.wave;
+  tabBtn(TAB_H, 'АНГАР · СЛИЯНИЕ', S.tab === 'hangar', '#9fe0ff', 'покупка · конвертер');
+  tabBtn(TAB_B, 'БОЙ', S.tab === 'battle', '#ff9b6b', w ? 'Ткачей: ' + (w.enemies.length + (w.N - w.i)) + ' · ' + (w.name || '') : 'волна скоро');
+}
+
+/* --- экран АНГАР --- */
+function drawHangarUI() {
+  /* схема: ангар → бак → конвертер → $ */
+  const gen = beltSum(eRate) * reactorMult() * beltMult(), rn = rateNow(S);
+  const tm = tapMult();
+  const tapVal = Math.min(S.dep, rn * TAP_SEC * tm);
+  const y0 = 800, h = 58;
+  const cells = [
+    { x: 12, w: 214, t: 'КОРАБЛИ В АНГАРЕ', v: '+' + fmt(gen) + ' ⚡/сек', c: '#9fe0ff' },
+    { x: 252, w: 214, t: 'БАК · ТАП = +$' + fmt(tapVal) + (S.tapCombo > 1 ? ' · КОМБО ×' + tm.toFixed(1) : ''), v: fmt(S.dep) + ' ⚡', c: '#4fd0ff' },
+    { x: 492, w: 216, t: 'КОНВЕРТЕР', v: fmt(rn) + ' $/сек', c: '#8ef0c0' }
+  ];
+  for (const c of cells) {
+    rr(uctx, c.x, y0, c.w, h, 12);
+    uctx.fillStyle = 'rgba(8,16,30,.88)'; uctx.fill();
+    uctx.strokeStyle = c.c; uctx.lineWidth = 2; uctx.stroke();
+    uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+    uctx.fillStyle = '#5d7a99'; uctx.font = '11px sans-serif'; uctx.fillText(c.t, c.x + c.w / 2, y0 + 16);
+    uctx.fillStyle = c.c; uctx.font = 'bold 20px sans-serif'; uctx.fillText(c.v, c.x + c.w / 2, y0 + 40);
+  }
+  uctx.fillStyle = '#3f6f99'; uctx.font = 'bold 22px sans-serif'; uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+  uctx.fillText('→', 239, y0 + 32); uctx.fillText('→', 479, y0 + 32);
+
+  uctx.fillStyle = '#4f6b8c'; uctx.font = '12px sans-serif';
+  uctx.fillText('Тап по баку = ' + TAP_SEC + ' сек дохода; частые тапы дают КОМБО до ×' + (1 + TAP_COMBO_STEP * TAP_COMBO_MAX).toFixed(0) + ' (окно ' + TAP_COMBO_TIME + ' сек)', VW / 2, 874);
+
+  /* строка премиум-ангара */
+  const pParts = [];
+  for (let pp = 1; pp <= PREM_TIERS; pp++) if (S.premBelt[pp]) pParts.push(PREM_NAMES[pp - 1] + ' ×' + S.premBelt[pp]);
+  uctx.textAlign = 'left'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = '#ff9b6b'; uctx.font = 'bold 15px sans-serif';
+  uctx.fillText('★ ПРЕМИУМ-АНГАР: ' + (pParts.length ? pParts.join(' · ') : 'пусто — скуй за 2 ◈ ядра'), 14, 898);
+  uctx.textAlign = 'right'; uctx.fillStyle = '#c79bff'; uctx.font = 'bold 15px sans-serif';
+  uctx.fillText('◈ ядра: ' + S.cores, 706, 898);
+
+  /* подпись флагмана над пьедесталом */
+  if (hangarView.flagTier && camHangar) {
+    const labelY = (hangarView.flagTop || 2.56) + 0.4 + (hangarView.flagScale || 0) * 0.12 + 2.6;
+    const vp = new THREE.Vector3(0, labelY, hangarView.flagZ || -11.4).project(camHangar);
+    const px = ((vp.x * 0.5 + 0.5) * W - ox) / sc, py = ((-vp.y * 0.5 + 0.5) * H - oy) / sc;
+    const ft = hangarView.flagTier;
+    const nm = '★ ФЛАГМАН · Т' + ft + ' ' + (hangarView.flagPrem ? PREM_NAMES[Math.round(ft / PREM_MULT) - 1] : NAMES[ft - 1]);
+    const sub = ROLE_NAMES[roleOf(ft)] + ' · лучший корабль';
+    uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+    const bw = Math.max(240, nm.length * 11 + 44);
+    rr(uctx, px - bw / 2, py - 26, bw, 48, 12);
+    uctx.fillStyle = 'rgba(8,16,30,.86)'; uctx.fill();
+    uctx.strokeStyle = '#9fe0ff'; uctx.lineWidth = 2; uctx.stroke();
+    uctx.fillStyle = '#bfeaff'; uctx.font = 'bold 17px sans-serif';
+    uctx.fillText(nm, px, py - 9);
+    uctx.fillStyle = '#6c8db3'; uctx.font = '12px sans-serif';
+    uctx.fillText(sub, px, py + 11);
+  }
+
+  for (let i = 0; i < PACKS.length; i++) {
+    const r = buyRect(i), price = buyPrice(i), can = S.money >= price;
+    btn(r, '+' + PACKS[i], '$' + fmt(price), can ? '#ffd166' : '#22374f', !can);
+  }
+  const c1 = cost1(S.day), nMax = Math.floor(S.money / c1);
+  btn(B_MAX, 'МАКС', nMax > 0 ? '×' + fmt(nMax) + ' · $' + fmt(nMax * c1) : 'нет денег', nMax > 0 ? '#ffd166' : '#22374f', nMax < 1);
+
+  const rc = rateCost(S), canR = S.rateLvl < RATE_MAX && S.money >= rc;
+  btn(B_RATE, 'КОНВЕРТЕР +1', S.rateLvl >= RATE_MAX ? 'максимум' : '$' + fmt(rc), canR ? '#8ef0c0' : '#3f5876', !canR);
+  let nBuy = 0, tm2 = S.money, tl2 = S.rateLvl;
+  while (tl2 < RATE_MAX) { const c = 60 * Math.pow(RATE_COST_G, tl2); if (tm2 < c) break; tm2 -= c; tl2++; nBuy++; }
+  btn(B_RATEMAX, 'МАКС', nBuy ? '+' + nBuy + ' ур.' : 'нет денег', nBuy ? '#8ef0c0' : '#3f5876', !nBuy);
+
+  const sc2 = slotCost(S), canS = S.slotsN < MAX_SLOTS && S.money >= sc2;
+  btn(B_SLOT, 'СЛОТ +1', S.slotsN >= MAX_SLOTS ? 'все открыты' : '$' + fmt(sc2) + ' (' + S.slotsN + '/' + MAX_SLOTS + ')', canS ? '#9fe0ff' : '#3f5876', !canS);
+
+  const bc = beltCost(), canB = S.beltLvl < BELT_MAX && S.money >= bc;
+  btn(B_BELT, 'ЛЕНТА +25%', S.beltLvl >= BELT_MAX ? 'максимум' : '$' + fmt(bc) + ' · ×' + beltMult().toFixed(1), canB ? '#9fe0ff' : '#3f5876', !canB);
+  const mc = modCost();
+  btn(B_MODBUY, 'МОДУЛЬ', '$' + fmt(mc) + ' · запас ' + S.mods.length, S.money >= mc ? '#c79bff' : '#3f5876', S.money < mc);
+  btn(B_PREM, '★ ПРЕМИУМ', PREM_COST + ' ◈ · ангар ' + premTotal(), S.cores >= PREM_COST ? '#ff9b6b' : '#3f5876', S.cores < PREM_COST);
+  const hasShip = flagshipInfo().t > 0;
+  btn(B_VIEW, '🔍 ОСМОТР', hasShip ? 'корабли вблизи' : 'кораблей нет', hasShip ? '#9fe0ff' : '#3f5876', !hasShip);
+}
+
+/* --- экран ОСМОТР --- */
+const viewMatCache = {};
+function viewMatsFor(t, d) {
+  const key = t + '|' + d.c[0] + '|' + d.c[1] + '|' + (d.c[2] || '');
+  if (viewMatCache[key]) return viewMatCache[key];
+  const src = shipMatsFor(t, d);
+  /* В осмотре — те же материалы, что и в ангаре/бою: тёмная металлическая броня своего цвета.
+     Никакого осветления цвета: студийный свет сам делает корпус видимым, а материал остаётся
+     «плотным» (без эффекта белого/прозрачного пластика). DoubleSide — страховка от дыр,
+     если грань повёрнута от камеры. */
+  const out = src.map(function (m, i) {
+    if (!m.isMeshStandardMaterial) return m;
+    const c = m.clone();
+    c.side = THREE.DoubleSide;
+    c.envMapIntensity = (i === 0 ? 0.9 : (i === 1 ? 0.7 : 1.0));
+    /* чуть-чуть самоподсветки, чтобы самый тёмный корпус не терялся на чёрном фоне */
+    c.emissive.copy(c.color).multiplyScalar(i === 0 ? 0.12 : 0.05);
+    return c;
+  });
+  viewMatCache[key] = out;
+  return out;
+}
+/* относительный размер в осмотре: T1 ровно в 10 раз меньше T24 (шаг между тирами ~1.105×) */
+const VIEW_SMALL = 0.10;
+function viewSizeFactor(t) { return Math.pow(VIEW_SMALL, (TIERS - Math.min(t, TIERS)) / (TIERS - 1)); }
+/* эталон камеры — всегда габариты T24, поэтому корабли сравнимы по размеру независимо от состава ангара */
+let viewRefCache = null;
+function viewRefDims() {
+  if (viewRefCache) return viewRefCache;
+  let R = 3.2, Hh = 0.8;
+  const lod = SHIP3D.hq[TIERS] ? 'hq' : (SHIP3D.lq[TIERS] ? 'lq' : '');
+  if (lod) {
+    const m = buildShipModel(TIERS, lod, 'menu');
+    m.updateMatrixWorld(true);
+    const b = new THREE.Box3().setFromObject(m);
+    const sz = new THREE.Vector3(); b.getSize(sz);
+    const md = Math.max(sz.x, sz.y, sz.z) || 1;
+    const k = VIEW_LMAX / md;
+    R = 0.5 * Math.hypot(sz.x, sz.z) * k;
+    Hh = 0.5 * sz.y * k;
+  }
+  viewRefCache = { R: R, Hh: Hh };
+  return viewRefCache;
+}
+function buildViewScene() {
+  const sc = new THREE.Scene();
+  sc.fog = new THREE.FogExp2(0x010104, 0.012);
+  addStars(sc);
+  addLights(sc);
+  /* свет «студии»: лобовой (ходит за камерой) + контровой + тёплый снизу — корпус всегда читается, не силуэт */
+  sc.add(new THREE.HemisphereLight(0xcfe0ff, 0x202a3a, 0.34));
+  viewLight = new THREE.DirectionalLight(0xfff2e0, 0.80); sc.add(viewLight); sc.add(viewLight.target);
+  viewFill = new THREE.DirectionalLight(0xbfd8ff, 0.34); viewFill.position.set(-8, -6, 10); sc.add(viewFill); sc.add(viewFill.target);
+  const back = new THREE.DirectionalLight(0x9fc4ff, 0.50); back.position.set(-6, 5, -12); sc.add(back);
+  const low = new THREE.DirectionalLight(0xffb070, 0.20); low.position.set(8, -7, -6); sc.add(low);
+  /* штатный свет addLights в осмотре только мешает — приглушаем его, студийный даёт плотный корпус */
+  sc.traverse(function (o) { if (o.isDirectionalLight && o !== viewLight && o !== viewFill && !o.__st) o.intensity *= 0.38; });
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(3.6, 0.02, 6, 64),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.15, 0.45, 0.8).multiplyScalar(1.2), transparent: true, opacity: 0.85 }));
+  ring.rotation.x = Math.PI / 2; ring.position.y = -2.6; sc.add(ring);
+  view.ring = ring;
+  const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 900);
+  cam.position.set(0, 1, 12);
+  return { scene: sc, cam: cam };
+}
+function viewList() {
+  const out = [];
+  const fi = flagshipInfo();
+  if (fi.t) out.push({ t: fi.t, prem: fi.prem, flag: true });
+  for (let t = TIERS; t >= 1; t--) {
+    const cnt = Math.min(S.belt[t] || 0, 2);
+    for (let k = 0; k < cnt && out.length < 48; k++) out.push({ t: t, prem: false, flag: false });
+  }
+  for (let pp = PREM_TIERS; pp >= 1; pp--) {
+    const cntp = Math.min(S.premBelt[pp] || 0, 2);
+    for (let k = 0; k < cntp && out.length < 60; k++) out.push({ t: pp * PREM_MULT, prem: true, flag: false });
+  }
+  return out;
+}
+function viewLoad(i) {
+  if (!view.list.length) return;
+  view.idx = ((i % view.list.length) + view.list.length) % view.list.length;
+  const it = view.list[view.idx];
+  const lod = SHIP3D.hq[it.t] ? 'hq' : (SHIP3D.lq[it.t] ? 'lq' : '');
+  if (!lod) return;
+  if (!sceneView) {
+    const v = buildViewScene(); sceneView = v.scene; camView = v.cam;
+    camView.aspect = W / H; camView.updateProjectionMatrix();
+  }
+  if (view.ship) { sceneView.remove(view.ship); view.ship = null; }
+  const m = buildShipModel(it.t, lod, 'menu');
+  const vm = viewMatsFor(it.t, SHIP3D[lod][it.t]);
+  m.traverse(function (o) { if (o.isMesh) o.material = vm; });
+  m.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(m);
+  const size = new THREE.Vector3(); box.getSize(size);
+  const center = new THREE.Vector3(); box.getCenter(center);
+  const maxDim = Math.max(size.x, size.y, size.z) || 1;
+  /* размер показываем в тех же пропорциях, что и в ангаре: T1 ≈ 22% от T24; камера общая для всех */
+  const wn = viewSizeFactor(it.t);
+  const k = (VIEW_LMAX * wn) / maxDim;
+  m.scale.multiplyScalar(k);
+  m.position.set(-center.x * k, -center.y * k, -center.z * k);
+  const holder = new THREE.Group(); holder.add(m);
+  holder.rotation.y = Math.PI;   /* модель построена «спиной» к +Z — разворачиваем лицом к камере */
+  sceneView.add(holder);
+  view.ship = holder;
+  view.wn = wn;
+  const ref = viewRefDims();
+  view.R0 = ref.R; view.Hh0 = ref.Hh;
+  /* радиус текущего корабля — ближе него камера не подходит (иначе вид «изнутри» = тёмная тень) */
+  view.br = 0.5 * Math.hypot(size.x, size.z) * k;
+  view.brY = 0.5 * size.y * k;
+  const th0 = Math.tan(camView.fov * Math.PI / 360);
+  const dist0 = Math.max(ref.R / (th0 * camView.aspect), ref.Hh / (th0 * 0.58)) * 1.06;
+  view.zoomMin = Math.max(VIEW_ZOOM_MIN, Math.max(view.br, view.brY) * 2.2 / dist0);
+  if (view.zoom < view.zoomMin) view.zoom = view.zoomMin;
+  if (view.ring) { view.ring.scale.setScalar(wn); view.ring.position.y = -2.6 * wn; }
+  /* зум сохраняется при перелистывании (игрок сам решает, ближе/дальше) */
+  view.pitch = 0.16;
+  if (viewLight) viewLight.color.setHex(0xfff2e0);
+}
+function viewOpen() {
+  const list = viewList();
+  if (!list.length) { toast('В ангаре нет кораблей'); return; }
+  view.list = list; view.on = true; view.yaw = 0.7; view.zoom = 1; view.drag = false; view.lastDrag = 0;
+  viewLoad(0);
+  sfx('click');
+}
+function viewExit() { view.on = false; view.drag = false; sfx('click'); }
+function viewStep(d) { viewLoad(view.idx + d); sfx('click'); }
+function updateView(dt, ts) {
+  if (!view.drag && Date.now() - view.lastDrag > 1500) view.yaw += dt * 0.30;
+  const cam = camView;
+  const th = Math.tan(cam.fov * Math.PI / 360);
+  const dH = view.R0 / (th * cam.aspect);
+  const dV = view.Hh0 / (th * 0.58);
+  const dist = Math.max(dH, dV) * 1.06 * view.zoom;
+  const cp = Math.cos(view.pitch);
+  cam.position.set(dist * cp * Math.sin(view.yaw), dist * Math.sin(view.pitch), dist * cp * Math.cos(view.yaw));
+  cam.lookAt(0, 0, 0);
+  if (viewLight) viewLight.position.set(cam.position.x + cam.position.y * 0.2, cam.position.y + dist * 0.55, cam.position.z + dist * 0.5);
+  if (viewFill) viewFill.position.set(cam.position.x * 0.6 - cam.position.z * 0.5, -dist * 0.6, cam.position.z * 0.6 + cam.position.x * 0.5);
+}
+function drawViewUI() {
+  const it = view.list[view.idx];
+  if (!it) return;
+  const nm = it.prem ? PREM_NAMES[Math.round(it.t / PREM_MULT) - 1] : NAMES[it.t - 1];
+  const rl = roleOf(it.t), tc = tierCss(it.t);
+  uctx.fillStyle = 'rgba(6,13,26,.86)'; rr(uctx, 12, 104, 696, 120, 16); uctx.fill();
+  uctx.strokeStyle = tc; uctx.lineWidth = 2; uctx.stroke();
+  uctx.textAlign = 'left'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = tc; uctx.font = 'bold 28px sans-serif';
+  uctx.fillText((it.flag ? '★ ФЛАГМАН · ' : '') + nm + ' · Т' + it.t, 28, 136);
+  uctx.fillStyle = ROLE_COLORS[rl]; uctx.font = 'bold 16px sans-serif';
+  uctx.fillText('Ветка: ' + ROLE_NAMES[rl] + ' — ' + ROLE_DESC[rl], 28, 170);
+  uctx.fillStyle = '#8fb3d6'; uctx.font = '15px sans-serif';
+  uctx.fillText('урон ' + fmt(dps(it.t, 1)) + '/сек (уровень 1) · размер ' + Math.round(view.wn * 100) + '% от Т' + TIERS + ' (Т1 = 10%)', 28, 198);
+  uctx.textAlign = 'right'; uctx.fillStyle = '#6c8db3'; uctx.font = 'bold 16px sans-serif';
+  uctx.fillText((view.idx + 1) + ' / ' + view.list.length, 694, 136);
+
+  btn(B_VIEWPREV, '◀ ПРЕД', '', '#9fe0ff', false);
+  btn(B_VIEWEXIT, 'ЗАКРЫТЬ', '', '#9fe0ff', false);
+  btn(B_VIEWNEXT, 'СЛЕД ▶', '', '#9fe0ff', false);
+  btn(B_VIEWZIN, '＋ БЛИЖЕ', '', '#8ef0c0', view.zoom <= (view.zoomMin || VIEW_ZOOM_MIN) * 1.01);
+  btn(B_VIEWZOUT, '－ ДАЛЬШЕ', '', '#8ef0c0', view.zoom >= VIEW_ZOOM_MAX * 0.99);
+  uctx.textAlign = 'center'; uctx.fillStyle = '#4f6b8c'; uctx.font = '13px sans-serif';
+  uctx.fillText('Тащи по экрану — повернуть · ◀ ▶ — другие корабли', VW / 2, 1186);
+}
+
+/* --- экран БОЙ --- */
+function drawBattleUI() {
+  const s = S.sel >= 0 ? S.slots[S.sel] : null;
+  if (s && s.t) {
+    uctx.textAlign = 'left'; uctx.textBaseline = 'middle';
+    uctx.fillStyle = tierCss(s.t); uctx.font = 'bold 21px sans-serif';
+    uctx.fillText(slotName(s) + ' · Т' + s.t + ' · ур.' + s.l + '/' + LVL_MAX, 16, 996);
+    uctx.fillStyle = '#dfe9f5'; uctx.font = '15px sans-serif';
+    uctx.fillText('урон ' + fmt(effDps(s)) + '/сек', 480, 996);
+    const rl0 = roleOf(s.t);
+    uctx.fillStyle = ROLE_COLORS[rl0]; uctx.font = 'bold 14px sans-serif';
+    uctx.fillText('Ветка: ' + ROLE_NAMES[rl0] + ' — ' + ROLE_DESC[rl0], 16, 1020);
+    const lc = lvlCost(s.t, s.l), maxed = s.l >= LVL_MAX, can = !maxed && S.money >= lc;
+    btn(B_UP, maxed ? 'МАКС. УРОВЕНЬ' : 'УЛУЧШИТЬ', maxed ? '' : '$' + fmt(lc), can ? '#8ef0c0' : '#3f5876', !can);
+    btn(B_MODS, 'МОДУЛИ', 'занято ' + shipModsUsed(s) + '/' + MOD_SLOTS, '#c79bff', false);
+    btn(B_HANGAR, 'В АНГАР', 'вернуть корабль', '#9fe0ff', false);
+    btn(B_SELL, 'ПРОДАТЬ', '+$' + fmt(sellValue(s)), '#ffb86b', false);
+  } else {
+    uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+    uctx.fillStyle = '#4f6b8c'; uctx.font = '15px sans-serif';
+    uctx.fillText('Тап по пустому слоту — выбрать корабль из ангара (свои ветки и бонусы)', VW / 2, 1010);
+    uctx.fillText('Тап по кораблю — меню: улучшить / вернуть в ангар / продать', VW / 2, 1036);
+    uctx.fillText('Ветки по тирам: Т1 Штурмовик · Т2 Щит · Т3 Поддержка · Т4 Штурмовик…', VW / 2, 1062);
+    uctx.fillStyle = '#33496a'; uctx.font = '13px sans-serif';
+    uctx.fillText('Бой идёт и во вкладке АНГАР — корабли стреляют сами', VW / 2, 1092);
+  }
+}
+
+function drawFooter() {
+  uctx.fillStyle = '#33496a'; uctx.font = '13px sans-serif'; uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+  uctx.fillText('v0.41 · 3D WebGL · MAX mini app', VW / 2, 1214);
+  btn(B_RESET, 'СБРОС', '', '#3f5876', true);
+  btn(B_SND, 'ЗВУК ⚙', '', '#8ef0c0', false);
+
+  if (S.toastT > 0) {
+    const a = Math.min(1, S.toastT / 0.35);
+    uctx.save(); uctx.globalAlpha = a;
+    uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+    uctx.fillStyle = 'rgba(4,10,22,.92)'; rr(uctx, VW / 2 - 250, 170, 500, 46, 12); uctx.fill();
+    uctx.fillStyle = '#ffd166'; uctx.font = 'bold 19px sans-serif';
+    uctx.fillText(S.toastText, VW / 2, 194);
+    uctx.restore();
+  }
+  if (S.over) {
+    uctx.fillStyle = 'rgba(2,4,10,.86)'; uctx.fillRect(0, 0, VW, VH);
+    uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+    uctx.fillStyle = '#ff6b7d'; uctx.font = 'bold 46px sans-serif';
+    uctx.fillText('БАЗА РАЗРУШЕНА', VW / 2, 420);
+    uctx.fillStyle = '#cfe4f7'; uctx.font = '24px sans-serif';
+    uctx.fillText('Дней пережито: ' + (S.day - 1), VW / 2, 500);
+    uctx.fillStyle = '#6c8db3'; uctx.font = '19px sans-serif';
+    uctx.fillText('Кормчий: «Я не помню, что было после. Начнём с начала.»', VW / 2, 566);
+    uctx.fillText('Рекорд: ' + S.best + ' дней', VW / 2, 612);
+    btn(B_RESTART, 'ЗАНОВО', 'тот же док, новый день', '#9fe0ff', false);
+  }
+}
+
+/* ---------- оверлей модулей ---------- */
+const MOD_GRID = { x: 12, y: 262, cw: 344, ch: 94, gx: 8, gy: 8 };
+function modCardRect(i) {
+  const col = i % 2, row = Math.floor(i / 2);
+  return { x: MOD_GRID.x + col * (MOD_GRID.cw + MOD_GRID.gx), y: MOD_GRID.y + row * (MOD_GRID.ch + MOD_GRID.gy), w: MOD_GRID.cw, h: MOD_GRID.ch };
+}
+function drawModsUI() {
+  const ship = S.sel >= 0 ? S.slots[S.sel] : null;
+  uctx.fillStyle = 'rgba(3,7,15,.94)'; uctx.fillRect(0, 0, VW, VH);
+  uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = '#c79bff'; uctx.font = 'bold 26px sans-serif';
+  uctx.fillText('МОДУЛИ' + (ship && ship.t ? ' · ' + NAMES[ship.t - 1] : ''), VW / 2, 186);
+  uctx.fillStyle = '#6c8db3'; uctx.font = '13px sans-serif';
+  uctx.fillText('Тап по модулю — надеть на выбранный корабль или снять. Слоты: ' + (ship && ship.t ? shipModsUsed(ship) + '/' + MOD_SLOTS : 'нет корабля'), VW / 2, 216);
+  uctx.fillText('Модули дают за отбитый накат (каждый 5-й день) или покупаются в ангаре. 3 одинаковых свободных сливаются в уровень выше.', VW / 2, 238);
+  for (let i = 0; i < S.mods.length && i < 16; i++) {
+    const m = S.mods[i], T = MOD_TYPES[m.t], r = modCardRect(i), owner = modOwner(m.id);
+    rr(uctx, r.x, r.y, r.w, r.h, 12);
+    uctx.fillStyle = owner >= 0 ? 'rgba(30,48,74,.95)' : 'rgba(10,20,38,.95)'; uctx.fill();
+    uctx.strokeStyle = owner === S.sel ? '#c79bff' : (owner >= 0 ? '#3b5877' : '#22374f'); uctx.lineWidth = 2.5; uctx.stroke();
+    uctx.textAlign = 'left';
+    uctx.fillStyle = '#dfe9f5'; uctx.font = 'bold 19px sans-serif'; uctx.fillText(T.name + ' · ур.' + m.l, r.x + 14, r.y + 28);
+    uctx.fillStyle = '#8ef0c0'; uctx.font = '14px sans-serif'; uctx.fillText(T.stat + ' ×' + m.l, r.x + 14, r.y + 54);
+    uctx.fillStyle = owner === S.sel ? '#c79bff' : (owner >= 0 ? '#ff9b6b' : '#6c8db3'); uctx.font = '13px sans-serif';
+    uctx.fillText(owner === S.sel ? 'НА КОРАБЛЕ — тап: снять' : (owner >= 0 ? 'НА ДРУГОМ КОРАБЛЕ' : 'СВОБОДЕН — тап: надеть'), r.x + 14, r.y + 78);
+  }
+  if (!S.mods.length) {
+    uctx.textAlign = 'center'; uctx.fillStyle = '#4f6b8c'; uctx.font = '16px sans-serif';
+    uctx.fillText('Модулей пока нет — отбей накат или купи в ангаре', VW / 2, 420);
+  }
+  btn(B_CLOSE, 'ЗАКРЫТЬ', '', '#9fe0ff', false);
+}
+
+/* ---------- экран настроек звука ---------- */
+const SND_ROWS = [
+  { key: 'volSfx', label: 'ЭФФЕКТЫ', y: 470, color: '#8ef0c0' },
+  { key: 'volMus', label: 'МУЗЫКА', y: 570, color: '#9fe0ff' },
+  { key: 'volVoice', label: 'ГОЛОС (скоро)', y: 670, color: '#c79bff' }
+];
+const B_SNDTOG = { x: 190, y: 344, w: 340, h: 60 };
+function sliderRect(row) { return { x: 70, y: row.y - 34, w: 580, h: 68 }; }
+let dragSlider = null;
+function drawSoundUI() {
+  uctx.fillStyle = 'rgba(2,5,12,.93)'; uctx.fillRect(0, 0, VW, VH);
+  uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = '#9fe0ff'; uctx.font = 'bold 30px sans-serif';
+  uctx.fillText('ЗВУК', VW / 2, 300);
+  btn(B_SNDTOG, S.snd ? 'ЗВУК: ВКЛ' : 'ЗВУК: ВЫКЛ', '', S.snd ? '#8ef0c0' : '#3f5876', !S.snd);
+  for (const row of SND_ROWS) {
+    const v = S[row.key];
+    uctx.textAlign = 'left'; uctx.fillStyle = '#5d7a99'; uctx.font = 'bold 16px sans-serif';
+    uctx.fillText(row.label, 90, row.y - 22);
+    uctx.textAlign = 'right'; uctx.fillStyle = row.color; uctx.font = 'bold 16px sans-serif';
+    uctx.fillText(Math.round(v * 100) + '%', 630, row.y - 22);
+    uctx.fillStyle = '#0e1e36'; rr(uctx, 90, row.y, 540, 18, 9); uctx.fill();
+    uctx.fillStyle = row.color; rr(uctx, 90, row.y, Math.max(6, 540 * v), 18, 9); uctx.fill();
+    uctx.beginPath(); uctx.arc(90 + 540 * v, row.y + 9, 13, 0, 6.283); uctx.fillStyle = '#e8f4ff'; uctx.fill();
+  }
+  uctx.textAlign = 'center'; uctx.fillStyle = '#4f6b8c'; uctx.font = '13px sans-serif';
+  uctx.fillText('Веди ползунок пальцем. Голос — заготовка под будущую озвучку.', VW / 2, 760);
+  btn(B_CLOSE, 'ЗАКРЫТЬ', '', '#9fe0ff', false);
+}
+
+/* ---------- оверлей выбора корабля для развёртывания ---------- */
+function drawDeployUI() {
+  uctx.fillStyle = 'rgba(3,7,15,.94)'; uctx.fillRect(0, 0, VW, VH);
+  uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = '#9fe0ff'; uctx.font = 'bold 26px sans-serif';
+  uctx.fillText('ВЫБЕРИ КОРАБЛЬ · СЛОТ ' + (S.deploySlot + 1), VW / 2, 186);
+  uctx.fillStyle = '#6c8db3'; uctx.font = '13px sans-serif';
+  uctx.fillText('У кораблей разные ветки: Штурмовик (+25% урон) · Щит (копит щит базы) · Поддержка (+15% урон всем)', VW / 2, 216);
+  uctx.fillText('Тап по карточке — развернуть в этот слот. Отмена — «ЗАКРЫТЬ».', VW / 2, 238);
+
+  const list = deployList();
+  for (let i = 0; i < list.length && i < 16; i++) {
+    const e = list[i], r = modCardRect(i), rl = roleOf(e.t), col = ROLE_COLORS[rl];
+    rr(uctx, r.x, r.y, r.w, r.h, 12);
+    uctx.fillStyle = 'rgba(10,20,38,.95)'; uctx.fill();
+    uctx.strokeStyle = e.kind === 'p' ? '#ff9b6b' : '#2b4463'; uctx.lineWidth = 2.5; uctx.stroke();
+    uctx.textAlign = 'left';
+    uctx.fillStyle = e.kind === 'p' ? '#ffb86b' : tierCss(e.t); uctx.font = 'bold 19px sans-serif';
+    uctx.fillText(entryName(e) + ' · Т' + e.t + ' ×' + e.count, r.x + 14, r.y + 24);
+    uctx.fillStyle = col; uctx.font = 'bold 13px sans-serif';
+    uctx.fillText(ROLE_NAMES[rl] + ' — ' + ROLE_SHORT[rl], r.x + 14, r.y + 50);
+    uctx.fillStyle = '#8fb3d6'; uctx.font = '13px sans-serif';
+    uctx.fillText('урон ' + fmt(dps(e.t, 1) * roleDmgMult(e.t)) + '/сек · ⚡ ' + fmt(eRate(e.t)) + '/сек', r.x + 14, r.y + 74);
+  }
+  if (!list.length) {
+    uctx.textAlign = 'center'; uctx.fillStyle = '#4f6b8c'; uctx.font = '16px sans-serif';
+    uctx.fillText('В ангаре нет кораблей — купи пачку во вкладке АНГАР', VW / 2, 420);
+  }
+  btn(B_CLOSE, 'ЗАКРЫТЬ', '', '#9fe0ff', false);
+}
+
+/* ---------- главное меню ---------- */
+function drawMenu() {
+  const mg = uctx.createLinearGradient(0, 0, 0, VH);
+  mg.addColorStop(0, 'rgba(3,6,14,.55)'); mg.addColorStop(0.20, 'rgba(3,6,14,.12)');
+  mg.addColorStop(0.40, 'rgba(3,6,14,.08)'); mg.addColorStop(0.62, 'rgba(3,6,14,.58)');
+  mg.addColorStop(1, 'rgba(3,6,14,.86)');
+  uctx.fillStyle = mg; uctx.fillRect(0, 0, VW, VH);
+  uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+  uctx.fillStyle = '#9fe0ff'; uctx.font = 'bold 62px sans-serif';
+  uctx.fillText('ТИХИЙ ВИТОК', VW / 2, 300);
+  uctx.fillStyle = '#5d7a99'; uctx.font = '16px sans-serif';
+  uctx.fillText('космическая сцепка · защита дока', VW / 2, 356);
+
+  const canPlay = hasSave && !S.over;
+  btn(M_PLAY, 'ПРОДОЛЖИТЬ', canPlay ? ('День ' + S.day + ' · рекорд ' + S.best) : (hasSave ? 'прошлая попытка проиграна' : 'сохранения нет'), canPlay ? '#8ef0c0' : '#3f5876', !canPlay);
+  const pend = Date.now() - menuNewT < 2500;
+  btn(M_NEW, pend ? 'ТОЧНО? ТАП ЕЩЁ РАЗ' : 'НОВАЯ ИГРА', pend ? 'сейв будет стёрт' : 'начать с первого дня', pend ? '#ff7a8a' : '#ffd166', false);
+  btn(M_SND, 'ЗВУК ⚙', '', '#9fe0ff', false);
+  btn(M_HOW, 'КАК ИГРАТЬ', '', '#c79bff', false);
+
+  uctx.fillStyle = '#33496a'; uctx.font = '13px sans-serif';
+  uctx.fillText('v0.41 · 3D WebGL · MAX mini app', VW / 2, 1214);
+}
+
+/* ---------- ввод ---------- */
+let SLOT_SCREEN = [];
+function projectSlots() {
+  SLOT_SCREEN = [];
+  for (let i = 0; i < MAX_SLOTS; i++) {
+    const v = new THREE.Vector3(SLOT_POS[i].x, 0.9, SLOT_POS[i].z).project(camBattle);
+    SLOT_SCREEN.push({ x: (v.x * 0.5 + 0.5) * W, y: (-v.y * 0.5 + 0.5) * H });
+  }
+}
+function switchTab(tab) {
+  if (S.tab === tab) { S.mode = null; return; }
+  fade = { t: 0, dur: 0.55, to: tab, switched: false };
+}
+function onDown(px, py) {
+  initAudio();
+  const p = { x: (px - ox) / sc, y: (py - oy) / sc };
+  if (S.tutPage >= 0) {
+    if (inRect(p, B_TUT)) { S.tutPage++; if (S.tutPage >= TUT.length) S.tutPage = -1; sfx('click'); save(); }
+    return;
+  }
+  if (S.mode === 'sound') {
+    if (inRect(p, B_CLOSE)) { S.mode = null; return; }
+    if (inRect(p, B_SNDTOG)) { S.snd = !S.snd; applyVolumes(); sfx('click'); save(); return; }
+    for (const row of SND_ROWS) {
+      if (inRect(p, sliderRect(row))) {
+        dragSlider = row;
+        S[row.key] = Math.max(0, Math.min(1, (p.x - 90) / 540));
+        applyVolumes();
+        return;
+      }
+    }
+    return;
+  }
+  if (uiScreen === 'menu') {
+    if (inRect(p, M_PLAY)) {
+      if (!hasSave) { sfx('click'); return; }
+      uiScreen = 'play'; setMusicMode(S.tab === 'battle' ? 'battle' : 'hangar'); sfx('click');
+      return;
+    }
+    if (inRect(p, M_NEW)) {
+      const now = Date.now();
+      if (hasSave && now - menuNewT > 2500) { menuNewT = now; sfx('click'); return; }
+      const b = S.best; S = fresh(); S.best = b; S.tab = 'hangar'; S.mode = null;
+      uiScreen = 'play'; clearEnemies(); hasSave = true; setMusicMode('hangar'); sfx('click'); save();
+      return;
+    }
+    if (inRect(p, M_SND)) { S.mode = 'sound'; return; }
+    if (inRect(p, M_HOW)) { S.tutPage = 0; return; }
+    return;
+  }
+  if (S.over) {
+    if (inRect(p, B_RESTART)) { const b = S.best; S = fresh(); S.best = b; S.tab = 'hangar'; clearEnemies(); setMusicMode('hangar'); save(); }
+    return;
+  }
+  /* экран ОСМОТР корабля */
+  if (view.on) {
+    if (inRect(p, B_VIEWEXIT)) { viewExit(); return; }
+    if (inRect(p, B_VIEWPREV)) { viewStep(-1); return; }
+    if (inRect(p, B_VIEWNEXT)) { viewStep(1); return; }
+    if (inRect(p, B_VIEWZIN)) { view.zoom = Math.max(view.zoomMin || VIEW_ZOOM_MIN, view.zoom * 0.72); return; }
+    if (inRect(p, B_VIEWZOUT)) { view.zoom = Math.min(VIEW_ZOOM_MAX, view.zoom * 1.39); return; }
+    view.drag = true; view.dragX = px; view.dragY = py; view.lastDrag = Date.now();
+    return;
+  }
+  /* вкладки — всегда */
+  if (inRect(p, TAB_H)) { switchTab('hangar'); return; }
+  if (inRect(p, TAB_B)) { switchTab('battle'); return; }
+  if (inRect(p, B_RESET)) { resetTap(); return; }
+  if (inRect(p, B_SND)) { S.mode = 'sound'; return; }
+  if (inRect(p, HUD_DEP)) { tapDeposit(); return; }
+  if (S.mode === 'mods') {
+    if (inRect(p, B_CLOSE)) { S.mode = null; return; }
+    for (let i = 0; i < S.mods.length && i < 16; i++) if (inRect(p, modCardRect(i))) { tapMod(S.mods[i].id); return; }
+    return;
+  }
+  if (S.mode === 'deploy') {
+    if (inRect(p, B_CLOSE)) { S.mode = null; return; }
+    const list = deployList();
+    for (let i = 0; i < list.length && i < 16; i++) if (inRect(p, modCardRect(i))) { const e = list[i]; deployChosen(S.deploySlot, e.kind, e.kind === 'p' ? e.p : e.t); return; }
+    return;
+  }
+
+  if (S.tab === 'battle') {
+    let bestI = -1, bestD = 1e9;
+    for (let i = 0; i < MAX_SLOTS; i++) {
+      const dx = SLOT_SCREEN[i].x - px, dy = SLOT_SCREEN[i].y - py;
+      const d = dx * dx + dy * dy;
+      if (d < bestD) { bestD = d; bestI = i; }
+    }
+    if (bestD < 46 * 46) { tapSlot(bestI); return; }
+    const s = S.sel >= 0 ? S.slots[S.sel] : null;
+    if (s && s.t) {
+      if (inRect(p, B_UP)) { upgradeSel(); return; }
+      if (inRect(p, B_MODS)) { S.mode = 'mods'; return; }
+      if (inRect(p, B_HANGAR)) { hangarSel(); return; }
+      if (inRect(p, B_SELL)) { sellSel(); return; }
+    }
+    S.sel = -1;
+    return;
+  }
+
+  /* вкладка АНГАР */
+  if (inRect(p, B_VIEW)) { viewOpen(); return; }
+  if (inRect(p, DEP_CELL)) { tapDeposit(); return; }
+  if (inRect(p, B_MAX)) { buyMax(); return; }
+  for (let i = 0; i < PACKS.length; i++) if (inRect(p, buyRect(i))) { buyPack(i); return; }
+  if (inRect(p, B_RATE)) { upRate(); return; }
+  if (inRect(p, B_RATEMAX)) { buyRateMax(); return; }
+  if (inRect(p, B_BELT)) { upBelt(); return; }
+  if (inRect(p, B_SLOT)) { buySlot(); return; }
+  if (inRect(p, B_MODBUY)) { buyModule(); return; }
+  if (inRect(p, B_PREM)) { craftPrem(); return; }
+}
+uic.addEventListener('pointerdown', e => { e.preventDefault(); onDown(e.clientX, e.clientY); });
+uic.addEventListener('pointermove', e => {
+  if (view.on && view.drag) {
+    const dx = e.clientX - view.dragX, dy = e.clientY - view.dragY;
+    view.dragX = e.clientX; view.dragY = e.clientY;
+    view.yaw -= dx * 0.008;
+    view.pitch = Math.max(-0.45, Math.min(0.8, view.pitch + dy * 0.004));
+    view.lastDrag = Date.now();
+    return;
+  }
+  if (!dragSlider) return;
+  const p = { x: (e.clientX - ox) / sc, y: (e.clientY - oy) / sc };
+  S[dragSlider.key] = Math.max(0, Math.min(1, (p.x - 90) / 540));
+  applyVolumes();
+});
+uic.addEventListener('pointerup', () => { if (view.drag) view.drag = false; if (dragSlider) { dragSlider = null; save(); } });
+uic.addEventListener('pointercancel', () => { view.drag = false; dragSlider = null; });
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+document.addEventListener('gesturestart', e => e.preventDefault());
+
+/* ---------- resize ---------- */
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  glc.style.width = W + 'px'; glc.style.height = H + 'px';
+  uic.style.width = W + 'px'; uic.style.height = H + 'px';
+  uic.width = Math.round(W * dpr); uic.height = Math.round(H * dpr);
+  sc = Math.min(W / VW, H / VH); ox = (W - VW * sc) / 2; oy = (H - VH * sc) / 2;
+  if (renderer) {
+    renderer.setPixelRatio(dpr); renderer.setSize(W, H, false);
+    camBattle.aspect = W / H; camBattle.updateProjectionMatrix();
+    camHangar.aspect = W / H; camHangar.updateProjectionMatrix();
+    if (camMenu) { camMenu.aspect = W / H; camMenu.updateProjectionMatrix(); }
+    if (camView) { camView.aspect = W / H; camView.updateProjectionMatrix(); }
+    resizeBloom();
+  }
+  starU.px.value = dpr;
+}
+window.addEventListener('resize', resize);
+
+/* ---------- цикл ---------- */
+let last = 0;
+function frame(ts) {
+  if (!last) last = ts;
+  let dt = (ts - last) / 1000; last = ts;
+  if (dt > 0.05) dt = 0.05;
+  starU.time.value = ts * 0.001;
+  update(dt);
+  if (window.__maxSyncBack) window.__maxSyncBack();
+
+  if (fade) {
+    fade.t += dt;
+    if (!fade.switched && fade.t >= fade.dur * 0.45) {
+      fade.switched = true;
+      S.tab = fade.to; S.sel = -1; S.mode = null;
+      setMusicMode(S.tab);
+      save();
+    }
+    if (fade.t >= fade.dur) fade = null;
+  }
+
+  if (uiScreen === 'menu') {
+    syncMenuShip();
+    if (menuShip) {
+      menuShip.rotation.y = Math.PI + Math.sin(ts * 0.0004) * 0.26;
+      menuShip.rotation.x = -0.12 + Math.sin(ts * 0.00027) * 0.04;
+      menuShip.rotation.z = Math.sin(ts * 0.00021) * 0.06;
+      menuShip.position.y = Math.sin(ts * 0.0012) * 0.03;
+    }
+    camMenu.position.x = Math.sin(ts * 0.00021) * 0.35;
+    camMenu.position.y = 1.0 + Math.sin(ts * 0.0004) * 0.08;
+    camMenu.lookAt(0.0, -0.55, 0.0);
+    renderScene(sceneMenu, camMenu);
+  } else if (view.on) {
+    updateView(dt, ts);
+    renderScene(sceneView, camView);
+  } else if (S.tab === 'battle') {
+    if (baseRing) { if (S.shield > 0) baseRing.material.color.setRGB(0.66, 0.45, 0.98); else baseRing.material.color.setRGB(0.30, 0.70, 1.05); }
+    syncBattleSlots();
+    projectSlots();
+    const bt = ts * 0.001;
+    /* покачивание кораблей: ощущение, что они висят в полёте, а не стоят на месте */
+    for (let i = 0; i < MAX_SLOTS; i++) {
+      const sm = slotMesh[i];
+      if (sm && sm.group) {
+        const g = sm.group, ph = sm.ph || 0;
+        g.position.y = (sm.baseY || 0.42) + Math.sin(bt * 2.1 + ph) * 0.075 + Math.sin(bt * 0.9 + ph * 0.7) * 0.035;
+        g.rotation.z = Math.sin(bt * 1.35 + ph) * 0.08;
+        g.rotation.x = Math.sin(bt * 1.75 + ph * 1.7) * 0.05;
+        g.rotation.y = Math.sin(bt * 0.85 + ph * 0.6) * 0.085;
+        if (sm.trail) { sm.trail.material.opacity = 0.52 + Math.sin(bt * 6.3 + i) * 0.14; sm.trail.scale.z = 0.9 + Math.sin(bt * 2.6 + i * 1.3) * 0.1; }
+      }
+    }
+    camBattle.position.x = Math.sin(ts * 0.00008) * 1.6;
+    camBattle.position.y = 13.5 + Math.sin(bt * 1.05) * 0.24 + Math.sin(bt * 0.41) * 0.10;
+    camBattle.position.z = 12.5 + Math.sin(bt * 0.63) * 0.4;
+    camBattle.lookAt(0, 0.6, -7);
+    camBattle.rotateZ(Math.sin(bt * 0.85) * 0.014);
+    updateFlight(dt);
+    for (let i = 0; i < MAX_SLOTS; i++) {
+      const rg = pads[i];
+      if (rg && rg.userData) {
+        rg.quaternion.copy(camBattle.quaternion);
+        rg.userData.outer.rotation.z = ts * 0.00018 * ((i % 2) ? 1 : -1) + i * 1.3;
+        rg.userData.inner.rotation.z = -ts * 0.0003 + i;
+      }
+    }
+    renderScene(sceneBattle, camBattle);
+  } else {
+    syncHangar();
+    if (hangarView.flagShip) {
+      hangarView.flagShip.rotation.y = Math.PI + Math.sin(ts * 0.00035) * 0.55;
+      hangarView.flagShip.position.y = hangarView.flagTop + 0.4 + Math.sin(ts * 0.0011) * 0.07;
+    }
+    camHangar.position.x = hangarView.camBase.x + Math.sin(ts * 0.00014) * 2.2;
+    camHangar.position.z = hangarView.camBase.z + Math.cos(ts * 0.00014) * 0.8;
+    camHangar.lookAt(hangarView.look);
+    renderScene(sceneHangar, camHangar);
+  }
+
+  uctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  uctx.clearRect(0, 0, W, H);
+  uctx.save();
+  uctx.beginPath(); uctx.rect(ox, oy, VW * sc, VH * sc); uctx.clip();
+  uctx.translate(ox, oy); uctx.scale(sc, sc);
+  if (uiScreen === 'menu') {
+    drawMenu();
+  } else if (view.on) {
+    drawViewUI();
+  } else {
+    drawHud(); drawTabs();
+    if (S.tab === 'battle') drawBattleUI(); else drawHangarUI();
+    drawFooter();
+  }
+  if (S.mode === 'mods') drawModsUI();
+  if (S.mode === 'deploy') drawDeployUI();
+  if (S.mode === 'sound') drawSoundUI();
+  drawTutorial();
+  uctx.restore();
+
+  if (fade) {
+    const k = fade.t / fade.dur;
+    const a = Math.max(0, Math.min(1, k < 0.45 ? (k / 0.45) : (1 - (k - 0.45) / 0.55)));
+    uctx.fillStyle = 'rgba(2,5,12,' + a.toFixed(3) + ')';
+    uctx.fillRect(0, 0, W, H);
+  }
+
+  requestAnimationFrame(frame);
+}
+
+window.addEventListener('pointerdown', function () { initAudio(); });
+document.addEventListener('visibilitychange', function () { if (!document.hidden) initAudio(); });
+
+
+/* ---------- MAX mini app: мост MAX Bridge ---------- */
+(function () {
+  var WA = window.WebApp;
+  if (!WA) return;
+  var bb = WA.BackButton || null, lastShow = null;
+  function wantBack() {
+    return !!(uiScreen === 'play' || view.on || S.mode || S.tutPage >= 0);
+  }
+  function syncBack() {
+    var w = wantBack();
+    if (w === lastShow) return;
+    lastShow = w;
+    try { if (w) { if (bb) bb.show(); if (WA.enableClosingConfirmation) WA.enableClosingConfirmation(); }
+          else { if (bb) bb.hide(); if (WA.disableClosingConfirmation) WA.disableClosingConfirmation(); } } catch (e) {}
+  }
+  window.__maxSyncBack = syncBack;
+  if (bb && bb.onClick) bb.onClick(function () {
+    if (view.on) { viewExit(); }
+    else if (S.mode) { S.mode = null; save(); }
+    else if (S.tutPage >= 0) { S.tutPage = -1; save(); }
+    else if (uiScreen === 'play') { uiScreen = 'menu'; save(); }
+    syncBack();
+  });
+  try { if (WA.requestScreenMaxBrightness) WA.requestScreenMaxBrightness(); } catch (e) {}
+  syncBack();
+})();
+
+try {
+  initGL();
+  resize();
+  initAudio();
+  requestAnimationFrame(frame);
+} catch (err) {
+  document.body.innerHTML = '<div style="color:#fff;font:16px sans-serif;padding:20px">WebGL недоступен: ' + err.message + '</div>';
+}
+</script>
+</body>
+</html>
